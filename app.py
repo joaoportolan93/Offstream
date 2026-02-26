@@ -114,7 +114,7 @@ class ModernNavBar(QFrame):
 class DownloadItemWidget(QFrame):
     def __init__(self, title, progress=0, status="Baixando...", parent=None):
         super().__init__(parent)
-        self.setFixedHeight(80)
+        self.setMinimumHeight(80)
         self.setStyleSheet("""
             QFrame {
                 background-color: #252535;
@@ -140,6 +140,7 @@ class DownloadItemWidget(QFrame):
         info_layout = QVBoxLayout()
         self.title_lbl = QLabel(title)
         self.title_lbl.setStyleSheet("font-weight: bold; font-size: 14px;")
+        self.title_lbl.setWordWrap(True)
         
         self.status_lbl = QLabel(status) # Percentage or Status
         self.status_lbl.setStyleSheet("color: #a0a0a0; font-size: 12px;")
@@ -241,19 +242,7 @@ class MediaDownloaderPro(QMainWindow):
         search_layout = QHBoxLayout(search_frame)
         search_layout.setContentsMargins(10, 5, 10, 5)
         
-        plus_btn = QPushButton("+")
-        plus_btn.setFixedSize(40, 40)
-        plus_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #353545;
-                border-radius: 20px;
-                color: white;
-                font-size: 20px;
-                border: none;
-            }
-            QPushButton:hover { background-color: #454555; }
-        """)
-        
+
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("Cole ou Arraste o URL da Mídia")
         self.url_input.setStyleSheet("""
@@ -267,9 +256,9 @@ class MediaDownloaderPro(QMainWindow):
         """)
         self.url_input.returnPressed.connect(self.check_url)
         
-        paste_btn = QPushButton("Paste URL")
-        paste_btn.setCursor(Qt.PointingHandCursor)
-        paste_btn.setStyleSheet("""
+        verify_btn = QPushButton("Verificar Link")
+        verify_btn.setCursor(Qt.PointingHandCursor)
+        verify_btn.setStyleSheet("""
             QPushButton {
                 background-color: #353545;
                 border-radius: 15px;
@@ -279,11 +268,10 @@ class MediaDownloaderPro(QMainWindow):
             }
             QPushButton:hover { background-color: #454555; }
         """)
-        paste_btn.clicked.connect(self.paste_from_clipboard)
+        verify_btn.clicked.connect(self.check_url)
 
-        search_layout.addWidget(plus_btn)
         search_layout.addWidget(self.url_input)
-        search_layout.addWidget(paste_btn)
+        search_layout.addWidget(verify_btn)
         
         layout.addWidget(search_frame)
         
@@ -337,34 +325,6 @@ class MediaDownloaderPro(QMainWindow):
         fq_layout.addWidget(self.quality_combo)
         controls_layout.addLayout(fq_layout)
         
-        # Sliders
-        slider_layout = QHBoxLayout()
-        slider_lbl = QLabel("Downloads Simultâneos")
-        slider_lbl.setStyleSheet("color: #a0a0a0;")
-        self.simultaneous_slider = QSlider(Qt.Horizontal)
-        self.simultaneous_slider.setRange(1, 5)
-        self.simultaneous_slider.setValue(3)
-        self.simultaneous_slider.setStyleSheet("""
-             QSlider::groove:horizontal {
-                border: 1px solid #3d3d4d;
-                height: 4px;
-                background: #2d2d3d;
-                margin: 2px 0;
-                border-radius: 2px;
-            }
-            QSlider::handle:horizontal {
-                background: #4a90e2;
-                border: 1px solid #4a90e2;
-                width: 14px;
-                height: 14px;
-                margin: -6px 0;
-                border-radius: 7px;
-            }
-        """)
-        slider_layout.addWidget(slider_lbl)
-        slider_layout.addWidget(self.simultaneous_slider)
-        controls_layout.addLayout(slider_layout)
-        
         # Directory
         dir_layout = QHBoxLayout()
         self.dir_input = QLineEdit(self.download_directory)
@@ -403,6 +363,7 @@ class MediaDownloaderPro(QMainWindow):
         self.download_btn = QPushButton("⬇️ Download")
         self.download_btn.setFixedHeight(45)
         self.download_btn.setFixedWidth(140)
+        self.download_btn.setEnabled(False) # Default to false until verified
         self.download_btn.clicked.connect(self.start_download)
         self.download_btn.setStyleSheet("""
             QPushButton {
@@ -415,13 +376,12 @@ class MediaDownloaderPro(QMainWindow):
             }
             QPushButton:hover { background-color: #357abd; }
              QPushButton:pressed { margin-top: 2px; }
+            QPushButton:disabled {
+                background-color: #2a2a35;
+                color: #555;
+                border: 1px solid #353545;
+            }
         """)
-        
-        self.pause_btn = QPushButton("⏸️ Pausar")
-        self.pause_btn.setFixedHeight(40)
-        self.pause_btn.setStyleSheet(self.get_secondary_btn_style())
-        self.pause_btn.setEnabled(False)
-        self.pause_btn.clicked.connect(self.toggle_pause)
 
         self.cancel_btn = QPushButton("⏹️ Cancelar")
         self.cancel_btn.setFixedHeight(40)
@@ -430,7 +390,6 @@ class MediaDownloaderPro(QMainWindow):
         self.cancel_btn.clicked.connect(self.cancel_download)
         
         action_layout.addWidget(self.download_btn)
-        action_layout.addWidget(self.pause_btn)
         action_layout.addWidget(self.cancel_btn)
         
         controls_layout.addStretch()
@@ -666,12 +625,14 @@ class MediaDownloaderPro(QMainWindow):
             self.load_thumbnail(thumbnail_url)
         # Update Title placeholder (in real implementation, update a title label)
         print(f"Video Found: {info.get('title')}")
+        self.download_btn.setEnabled(True)
 
     def update_spotify_info_ui(self, info):
         self.spotify_songs = info.get('songs')
         if info.get('thumbnail'):
             self.load_thumbnail(info['thumbnail'])
         print(f"Spotify Found: {info.get('title')}")
+        self.download_btn.setEnabled(True)
 
     def load_thumbnail(self, url):
         try:
@@ -733,9 +694,12 @@ class MediaDownloaderPro(QMainWindow):
             self.downloads_container_layout.addWidget(item_widget)
             self.active_downloads.append(item_widget) # Track active widgets
 
+            self.is_cancelled = False
+            self.cancel_btn.setEnabled(True)
+            self.download_btn.setEnabled(False) # Wait for verification for next
+
             if self.download_pool is None:
-                max_workers = self.simultaneous_slider.value()
-                self.download_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+                self.download_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
                 threading.Thread(target=self.process_download_queue).start()
 
     def process_download_queue(self):
@@ -799,6 +763,9 @@ class MediaDownloaderPro(QMainWindow):
                 self.active_downloads.remove(widget)
 
     def _progress_hook(self, d, widget):
+        if self.is_cancelled:
+            raise Exception("Download Cancelado")
+
         if d['status'] == 'downloading':
             try:
                 p = d.get('_percent_str', '0%').replace('%', '')
@@ -872,11 +839,12 @@ class MediaDownloaderPro(QMainWindow):
         except Exception as e:
              QTimer.singleShot(0, lambda: widget.status_lbl.setText(f"Erro: {str(e)[:20]}"))
 
-    def toggle_pause(self):
-        pass 
-
     def cancel_download(self):
-        pass
+        self.is_cancelled = True
+        self.cancel_btn.setEnabled(False)
+        self.download_btn.setEnabled(True) # Re-enable in case they want to start again
+        with self.download_queue.mutex:
+            self.download_queue.queue.clear()
 
 
 if __name__ == "__main__":
