@@ -4,11 +4,11 @@
   
   # Offstream
   
-  **Your Premium Media Downloader for Windows & Mobile**
+  **Your Premium Media Downloader for Windows**
   
   [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
   [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-  [![Kivy](https://img.shields.io/badge/Kivy-2.3.0-green.svg)](https://kivy.org/)
+
   [![PySide6](https://img.shields.io/badge/PySide6-6.6.1-green.svg)](https://pypi.org/project/PySide6/)
 
   [🇧🇷 Português](README_PT.md) | [🇺🇸 English](README.md)
@@ -26,7 +26,7 @@
 
 ## 🌟 About the Project
 
-**Offstream** is a powerful and versatile media downloader designed to provide a seamless experience for downloading videos and audio from various platforms. Built with Python, PySide6, and Kivy, it offers a modern, dark-themed interface for both desktop (Windows) and mobile (Android) users.
+**Offstream** is a powerful and versatile media downloader designed to provide a seamless experience for downloading videos and audio from various platforms. Built with Python and PySide6, it offers a modern, dark-themed interface for Windows desktop users.
 
 Whether you want to save your favorite YouTube videos in high quality (up to 4K/8K if the video is available in that quality) or download entire Spotify playlists directly to your device, Offstream handles it all with ease and style. It combines robust functionality with a premium user experience, making media archiving simple and enjoyable.
 
@@ -39,12 +39,7 @@ graph TD
         UI_D[Offstream Pro UI] --> Logic_D[App Logic]
     end
 
-    subgraph Mobile [Android Mobile]
-        UI_M[Mobile UI] --> Logic_M[MediaDownloader Lib]
-    end
-
     Logic_D --> Core
-    Logic_M --> Core
 
     subgraph Core [Core Engine]
         DL[yt-dlp / FFmpeg]
@@ -54,7 +49,7 @@ graph TD
 
 ## 🚀 Features
 
-- **Multi-Platform**: Desktop (Windows) and Mobile (Android) (Obs: The mobile app is still under development).
+- **Windows Desktop**: A dedicated desktop application for Windows.
 - **High Quality**: Downloads up to 4K/8K.
 - **Spotify Support**: Download songs and playlists directly.
 - **Smart Queue**: Manage multiple downloads simultaneously.
@@ -82,12 +77,7 @@ graph TD
    python app.py
    ```
 
-### Mobile (Android)
-Requires [Buildozer](https://buildozer.readthedocs.io/en/latest/) (Linux/WSL).
-```bash
-cd mobile
-buildozer android debug
-```
+
 
 ## 🤝 Contributing
 

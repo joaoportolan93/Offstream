@@ -4,7 +4,7 @@
   
   # Offstream
   
-  **O Seu Downloader de Mídia Premium para Windows e Mobile**
+  **O Seu Downloader de Mídia Premium para Windows**
   
   [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
   [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
@@ -23,7 +23,7 @@
 
 ## 🌟 Sobre o Projeto
 
-**Offstream** é um downloader de mídia poderoso e versátil, projetado para oferecer uma experiência perfeita ao baixar vídeos e áudios de várias plataformas. Construído com Python, PySide6 e Kivy, ele oferece uma interface moderna com tema escuro tanto para desktop (Windows) quanto para usuários móveis (Android).
+**Offstream** é um downloader de mídia poderoso e versátil, projetado para oferecer uma experiência perfeita ao baixar vídeos e áudios de várias plataformas. Construído com Python e PySide6, ele oferece uma interface moderna com tema escuro para desktop (Windows).
 
 Se você deseja salvar seus vídeos favoritos do YouTube em alta qualidade (até 4K/8K se o vídeo estiver disponível nessa qualidade) ou baixar playlists inteiras do Spotify diretamente no seu dispositivo, o Offstream lida com tudo isso com facilidade e estilo. Ele combina funcionalidade robusta com uma experiência de usuário premium, tornando o arquivamento de mídia simples e agradável.
 
@@ -35,12 +35,7 @@ graph TD
         UI_D[Offstream Pro UI] --> Logic_D[App Logic]
     end
 
-    subgraph Mobile [Android Mobile]
-        UI_M[Mobile UI] --> Logic_M[MediaDownloader Lib]
-    end
-
     Logic_D --> Core
-    Logic_M --> Core
 
     subgraph Core [Core Engine]
         DL[yt-dlp / FFmpeg]
@@ -50,7 +45,7 @@ graph TD
 
 ## 🚀 Funcionalidades
 
-- **Multi-Plataforma**: Desktop (Windows) e Mobile (Android) (Obs: O app para mobile ainda está em desenvolvimento).
+- **Windows Desktop**: Aplicativo dedicado para Windows.
 - **Alta Qualidade**: Downloads de até 4K/8K.
 - **Suporte Spotify**: Baixe músicas e playlists diretamente.
 - **Fila Inteligente**: Gerencie múltiplos downloads simultaneamente.
