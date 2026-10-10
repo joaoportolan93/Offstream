@@ -1,14 +1,33 @@
 import os
 import base64
 
-# Configuração automática do PATH para encontrar o FFmpeg do WinGet
-winget_pkgs_dir = os.path.expandvars(r"%USERPROFILE%\AppData\Local\Microsoft\WinGet\Packages")
-if os.path.exists(winget_pkgs_dir):
-    for root, dirs, files in os.walk(winget_pkgs_dir):
-        if "ffmpeg.exe" in files and "bin" in root:
-            if root not in os.environ["PATH"]:
-                os.environ["PATH"] = root + os.pathsep + os.environ["PATH"]
-            break
+import shutil
+
+# Configuração automática do PATH para encontrar o FFmpeg
+def _setup_ffmpeg_path():
+    if shutil.which("ffmpeg"):
+        return
+    candidates = [
+        os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links"),
+        os.path.expandvars(r"%USERPROFILE%\AppData\Local\Microsoft\WinGet\Links"),
+        r"C:\ffmpeg\bin",
+        r"C:\Program Files\ffmpeg\bin",
+    ]
+    for p in candidates:
+        if os.path.exists(os.path.join(p, "ffmpeg.exe")):
+            if p not in os.environ["PATH"]:
+                os.environ["PATH"] = p + os.pathsep + os.environ["PATH"]
+            return
+
+    winget_pkgs_dir = os.path.expandvars(r"%USERPROFILE%\AppData\Local\Microsoft\WinGet\Packages")
+    if os.path.exists(winget_pkgs_dir):
+        for root, dirs, files in os.walk(winget_pkgs_dir):
+            if "ffmpeg.exe" in files and "bin" in root:
+                if root not in os.environ["PATH"]:
+                    os.environ["PATH"] = root + os.pathsep + os.environ["PATH"]
+                return
+
+_setup_ffmpeg_path()
 
 # Configurações de Segurança (Ofuscação Simples)
 _CID_OBF = "ZmVmYzdjZmQxMzllNmI0YjQ0NTQyY2E3ZDVmMzNhMWM="

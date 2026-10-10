@@ -55,15 +55,21 @@ def format_duration(dur_secs):
 
 
 class MyLogger:
+    """Logger do yt-dlp que mostra o erro real e guarda o último erro."""
+
+    def __init__(self):
+        self.last_error = ""
+
     def debug(self, msg):
         pass
 
     def warning(self, msg):
-        pass
+        # O aviso de "JavaScript runtime" aparece sempre e só polui o terminal
+        if msg and "javascript runtime" not in str(msg).lower():
+            print(f"[yt-dlp] Aviso: {msg}")
 
     def error(self, msg):
-        if "unavailable" in msg.lower() or "not available" in msg.lower():
-            print("\n[Offstream] ⚠️ VIDEO INDISPONÍVEL.")
-            print("[Offstream] Pulando para o próximo da fila...\n")
-        else:
-            print(f"Error: {msg}")
+        self.last_error = str(msg)
+        print(f"Error: {msg}")
+        if "unavailable" in self.last_error.lower() or "not available" in self.last_error.lower():
+            print("[Offstream] ⚠️ O yt-dlp reportou o vídeo como indisponível (veja a mensagem acima).")

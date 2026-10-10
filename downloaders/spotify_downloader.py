@@ -1,4 +1,5 @@
 import os
+import shutil
 import traceback
 from PySide6.QtCore import QTimer
 
@@ -94,7 +95,7 @@ def execute_spotify_download(formato, widget, songs, download_directory, save_hi
         downloader_settings = {
             'output': download_directory,
             'format': audio_format,
-            'ffmpeg': 'ffmpeg',
+            'ffmpeg': shutil.which('ffmpeg') or 'ffmpeg',
         }
 
         spotdl = Spotdl(
