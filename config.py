@@ -29,16 +29,56 @@ def _setup_ffmpeg_path():
 
 _setup_ffmpeg_path()
 
-# Configurações de Segurança (Ofuscação Simples)
+import sys
+import logging
+from logging.handlers import RotatingFileHandler
+
+# Configuração Central de Logs (Arquivo em AppData e Console seguro)
+def setup_logging():
+    base = os.environ.get("APPDATA")
+    app_dir = os.path.join(base, "Offstream") if base else os.path.join(os.path.expanduser("~"), ".offstream")
+    os.makedirs(app_dir, exist_ok=True)
+    log_file = os.path.join(app_dir, "offstream.log")
+
+    app_logger = logging.getLogger("offstream")
+    if app_logger.handlers:
+        return app_logger
+    app_logger.setLevel(logging.INFO)
+
+    file_handler = RotatingFileHandler(log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    file_handler.setFormatter(formatter)
+    app_logger.addHandler(file_handler)
+
+    # Adiciona console somente se stdout estiver disponível (não-None com pythonw)
+    if sys.stdout is not None:
+        try:
+            console_handler = logging.StreamHandler(sys.stdout)
+            console_handler.setFormatter(formatter)
+            app_logger.addHandler(console_handler)
+        except Exception:
+            pass
+
+    return app_logger
+
+logger = setup_logging()
+
+# Configurações de Segurança e Credenciais do Spotify
 _CID_OBF = "ZmVmYzdjZmQxMzllNmI0YjQ0NTQyY2E3ZDVmMzNhMWM="
 _SEC_OBF = "OTI5OWRlMGQ0OWFjOTEzOTZiYjQ5NDIyNmY5N2Y5MTE="
 
 def get_spotify_credentials():
+    env_id = os.environ.get("SPOTIFY_CLIENT_ID")
+    env_sec = os.environ.get("SPOTIFY_CLIENT_SECRET")
+    if env_id and env_sec:
+        return env_id, env_sec
+
     try:
         client_id = base64.b64decode(_CID_OBF).decode()[::-1]
         client_secret = base64.b64decode(_SEC_OBF).decode()[::-1]
         return client_id, client_secret
-    except:
+    except Exception as e:
+        logger.error(f"Erro ao obter credenciais padrão do Spotify: {e}")
         return "", ""
 
 SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET = get_spotify_credentials()

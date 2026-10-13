@@ -2,34 +2,43 @@ import sys
 import os
 import re
 import threading
-import queue
-import concurrent.futures
+import logging
 
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QFrame, QStackedWidget, QListWidget, QListWidgetItem,
-                               QComboBox, QSlider, QScrollArea, QFileDialog, QDialog)
-from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QPixmap, QImage, QPainter, QPainterPath
+                               QComboBox, QSlider, QScrollArea, QFileDialog, QDialog,
+                               QSystemTrayIcon, QMenu)
+from PySide6.QtCore import Qt, Signal, QTimer, QLockFile
+from PySide6.QtGui import QPixmap, QImage, QPainter, QPainterPath, QIcon, QAction
 
 from config import THEME_VARIABLES, GLOBAL_QSS_TEMPLATE
-from utils import _fetch_image_bytes, open_file_folder, format_duration
+from utils import _fetch_image_bytes, open_file_folder, format_duration, is_url, create_desktop_shortcut, get_resource_path
 from ui.widgets import ModernNavBar, HistoryItemRow, FavoriteItemRow, DownloadItemWidget
 from ui.dialogs import TrackSelectorDialog
-from downloaders.spotify_downloader import fetch_spotify_info, execute_spotify_download
-from downloaders.youtube_downloader import fetch_youtube_info, execute_youtube_download
+from ui.pages import HomePage, HistoryPage, FavoritesPage, SettingsPage
+from download_manager import DownloadManager, DownloadTask
+from downloaders.spotify_downloader import fetch_spotify_info
+from downloaders.youtube_downloader import fetch_youtube_info, search_youtube
 import storage
+
+logger = logging.getLogger("offstream")
 
 
 class MediaDownloaderPro(QMainWindow):
     update_video_info_signal = Signal(dict)
     update_spotify_info_signal = Signal(dict)
     update_thumbnail_signal = Signal(QImage)
+    url_check_error_signal = Signal(str)
+    search_results_signal = Signal(list, str)
     
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Offstream Pro")
         self.setMinimumSize(1100, 700)
+        self.setAcceptDrops(True)
+        self._is_force_quitting = False
+        self.setup_tray_icon()
         
         # Locks
         self.history_lock = threading.Lock()
@@ -37,16 +46,24 @@ class MediaDownloaderPro(QMainWindow):
         self.settings_lock = threading.Lock()
         
         # Logic Variables
-        self.download_queue = queue.Queue()
-        self.active_downloads = []
-        self.download_pool = None
         self.is_spotify_url = False
         self.spotify_songs = None
         self.download_directory = os.path.join(os.path.expanduser("~"), "Downloads")
-        self.is_cancelled = False
-        
+        self.current_verified_url = ""
+        # Maps task_id -> DownloadItemWidget
+        self.task_widgets: dict[str, DownloadItemWidget] = {}
+
         # Load persistent configurations
         self._load_settings()
+
+        # Download Manager Centralizado
+        self.download_manager = DownloadManager(concurrent_downloads=self.concurrent_downloads, parent=self)
+        self.download_manager.task_started.connect(self._on_task_started)
+        self.download_manager.task_progress.connect(self._on_task_progress)
+        self.download_manager.task_status.connect(self._on_task_status)
+        self.download_manager.task_finished.connect(self._on_task_finished)
+        self.download_manager.task_error.connect(self._on_task_error)
+        self.download_manager.task_cancelled.connect(self._on_task_cancelled)
         
         # Main Layout
         self.main_widget = QWidget()
@@ -64,313 +81,98 @@ class MediaDownloaderPro(QMainWindow):
         self.content_area.setObjectName("content_area")
         self.main_layout.addWidget(self.content_area)
         
-        self.setup_home_page()
-        self.setup_history_page()
-        self.setup_favorites_page()
-        self.setup_settings_page()
-        
+        # Inicialização das Páginas Modulares
+        self.home_page = HomePage(download_directory=self.download_directory, parent=self)
+        self.history_page = HistoryPage(parent=self)
+        self.favorites_page = FavoritesPage(parent=self)
+        self.settings_page = SettingsPage(parent=self)
+
+        self.content_area.addWidget(self.home_page)
+        self.content_area.addWidget(self.history_page)
+        self.content_area.addWidget(self.favorites_page)
+        self.content_area.addWidget(self.settings_page)
+
+        # Mapeamento de referências para compatibilidade direta de lógica
+        self.url_input = self.home_page.url_input
+        self.preview_frame = self.home_page.preview_frame
+        self.manual_cover_panel = self.home_page.manual_cover_panel
+        self.cover_url_input = self.home_page.cover_url_input
+        self.btn_load_manual_cover = self.home_page.btn_load_manual_cover
+        self.btn_download_cover_only = self.home_page.btn_download_cover_only
+        self.btn_copy_cover_link = self.home_page.btn_copy_cover_link
+        self.format_combo = self.home_page.format_combo
+        self.quality_combo = self.home_page.quality_combo
+        self.dir_input = self.home_page.dir_input
+        self.download_btn = self.home_page.download_btn
+        self.cancel_btn = self.home_page.cancel_btn
+        self.downloads_scroll_area = self.home_page.downloads_scroll_area
+        self.downloads_container = self.home_page.downloads_container
+        self.downloads_container_layout = self.home_page.downloads_container_layout
+
+        self.history_list = self.history_page.history_list
+        self.clear_btn = self.history_page.clear_btn
+
+        self.favorites_list = self.favorites_page.favorites_list
+
+        self.settings_dir_input = self.settings_page.settings_dir_input
+        self.settings_dir_btn = self.settings_page.settings_dir_btn
+        self.settings_concurrent_slider = self.settings_page.settings_concurrent_slider
+        self.settings_concurrent_val_lbl = self.settings_page.settings_concurrent_val_lbl
+        self.create_shortcut_btn = self.settings_page.create_shortcut_btn
+        self.settings_save_btn = self.settings_page.settings_save_btn
+
         self.setup_connections()
-        
-        # Apply Loaded Settings to UI Controls
+
+        # Aplica configurações carregadas na UI
         self.settings_dir_input.setText(self.download_directory)
         self.dir_input.setText(self.download_directory)
         self.settings_concurrent_slider.setValue(self.concurrent_downloads)
-        
-        # Load history and favorites
+        self.on_format_changed(self.format_combo.currentText())
+
+        # Carrega histórico e favoritos
         self._load_history()
         self._load_favorites()
-        
-        # Apply theme on startup
+
+        # Aplica tema escuro na inicialização
         self.apply_theme("dark")
-
-    def setup_home_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(40, 40, 40, 40)
-        layout.setSpacing(20)
-        
-        # Search Bar Area
-        search_frame = QFrame()
-        search_frame.setObjectName("search_frame")
-        search_frame.setFixedHeight(60)
-        search_layout = QHBoxLayout(search_frame)
-        search_layout.setContentsMargins(10, 5, 10, 5)
-        
-        self.url_input = QLineEdit()
-        self.url_input.setObjectName("url_input")
-        self.url_input.setPlaceholderText("Cole ou Arraste o URL da Mídia")
-        self.url_input.returnPressed.connect(self.check_url)
-        
-        verify_btn = QPushButton("Verificar Link")
-        verify_btn.setObjectName("verify_btn")
-        verify_btn.setCursor(Qt.PointingHandCursor)
-        verify_btn.clicked.connect(self.check_url)
-
-        search_layout.addWidget(self.url_input)
-        search_layout.addWidget(verify_btn)
-        
-        layout.addWidget(search_frame)
-        
-        # Main Content Grid (Preview + Controls)
-        content_grid_frame = QFrame()
-        content_grid_frame.setObjectName("content_grid_frame")
-        grid_layout = QHBoxLayout(content_grid_frame)
-        grid_layout.setContentsMargins(20, 20, 20, 20)
-        grid_layout.setSpacing(30)
-        
-        # Left side: Preview Box and Manual Cover Controls
-        left_layout = QVBoxLayout()
-        left_layout.setSpacing(12)
-        
-        self.preview_frame = QLabel("Preview")
-        self.preview_frame.setObjectName("preview_frame")
-        self.preview_frame.setAlignment(Qt.AlignCenter)
-        self.preview_frame.setFixedSize(320, 180)
-        left_layout.addWidget(self.preview_frame)
-        
-        # Manual Cover Panel
-        self.manual_cover_panel = QFrame()
-        self.manual_cover_panel.setObjectName("manual_cover_panel")
-        manual_cover_layout = QVBoxLayout(self.manual_cover_panel)
-        manual_cover_layout.setContentsMargins(10, 10, 10, 10)
-        manual_cover_layout.setSpacing(8)
-        
-        cover_lbl = QLabel("Imagem da Capa (Manual/URL)")
-        manual_cover_layout.addWidget(cover_lbl)
-        
-        self.cover_url_input = QLineEdit()
-        self.cover_url_input.setObjectName("cover_url_input")
-        self.cover_url_input.setPlaceholderText("Cole o link direto da imagem...")
-        manual_cover_layout.addWidget(self.cover_url_input)
-        
-        cover_actions_layout = QHBoxLayout()
-        cover_actions_layout.setSpacing(6)
-        
-        self.btn_load_manual_cover = QPushButton("🖼️ Carregar")
-        self.btn_load_manual_cover.setObjectName("btn_load_manual_cover")
-        self.btn_load_manual_cover.setFixedHeight(28)
-        self.btn_load_manual_cover.setCursor(Qt.PointingHandCursor)
-        self.btn_load_manual_cover.clicked.connect(self.load_manual_cover)
-        
-        self.btn_download_cover_only = QPushButton("💾 Baixar Capa")
-        self.btn_download_cover_only.setObjectName("btn_download_cover_only")
-        self.btn_download_cover_only.setFixedHeight(28)
-        self.btn_download_cover_only.setCursor(Qt.PointingHandCursor)
-        self.btn_download_cover_only.clicked.connect(self.download_cover_only)
-        
-        self.btn_copy_cover_link = QPushButton("📋 Copiar Link")
-        self.btn_copy_cover_link.setObjectName("btn_copy_cover_link")
-        self.btn_copy_cover_link.setFixedHeight(28)
-        self.btn_copy_cover_link.setCursor(Qt.PointingHandCursor)
-        self.btn_copy_cover_link.clicked.connect(self.copy_cover_link)
-        
-        cover_actions_layout.addWidget(self.btn_load_manual_cover)
-        cover_actions_layout.addWidget(self.btn_download_cover_only)
-        cover_actions_layout.addWidget(self.btn_copy_cover_link)
-        manual_cover_layout.addLayout(cover_actions_layout)
-        
-        left_layout.addWidget(self.manual_cover_panel)
-        self.manual_cover_panel.setVisible(False)
-        grid_layout.addLayout(left_layout)
-        
-        # Right: Controls
-        controls_layout = QVBoxLayout()
-        controls_layout.setSpacing(15)
-        
-        # Format & Quality Row
-        fq_layout = QHBoxLayout()
-        
-        self.format_combo = QComboBox()
-        self.format_combo.setObjectName("format_combo")
-        self.format_combo.addItems(["MP4", "WEBM", "Opus (Melhor)", "AAC 256k", "MP3", "WAV"])
-        
-        self.quality_combo = QComboBox()
-        self.quality_combo.setObjectName("quality_combo")
-        self.format_combo.currentTextChanged.connect(self.on_format_changed)
-        self.on_format_changed(self.format_combo.currentText())
- 
-        fq_lbl = QLabel("Formato")
-        fq_lbl.setStyleSheet("color: #a0a0a0;")
-        fq_layout.addWidget(fq_lbl)
-        fq_layout.addWidget(self.format_combo)
-        fq_layout.addWidget(QLabel("Qualidade"))
-        fq_layout.addWidget(self.quality_combo)
-        controls_layout.addLayout(fq_layout)
-        
-        # Directory
-        dir_layout = QHBoxLayout()
-        self.dir_input = QLineEdit(self.download_directory)
-        self.dir_input.setObjectName("dir_input")
-        self.dir_input.setReadOnly(True)
-        dir_btn = QPushButton("📂")
-        dir_btn.setObjectName("dir_btn")
-        dir_btn.setFixedSize(35, 35)
-        dir_btn.clicked.connect(self.choose_directory)
-        dir_layout.addWidget(self.dir_input)
-        dir_layout.addWidget(dir_btn)
-        controls_layout.addWidget(QLabel("Diretório de Download"))
-        controls_layout.addLayout(dir_layout)
-        
-        # Action Buttons
-        action_layout = QHBoxLayout()
-        action_layout.setAlignment(Qt.AlignCenter)
-        action_layout.setSpacing(20)
-        
-        self.download_btn = QPushButton("⬇️ Download")
-        self.download_btn.setObjectName("download_btn")
-        self.download_btn.setFixedHeight(45)
-        self.download_btn.setFixedWidth(140)
-        self.download_btn.setEnabled(False)
-        self.download_btn.clicked.connect(self.start_download)
- 
-        self.cancel_btn = QPushButton("⏹️ Cancelar")
-        self.cancel_btn.setObjectName("cancel_btn")
-        self.cancel_btn.setFixedHeight(40)
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self.cancel_download)
-        
-        action_layout.addWidget(self.download_btn)
-        action_layout.addWidget(self.cancel_btn)
-        
-        controls_layout.addStretch()
-        controls_layout.addLayout(action_layout)
-        
-        grid_layout.addLayout(controls_layout)
-        layout.addWidget(content_grid_frame)
-        
-        # Active Downloads Section
-        downloads_group = QFrame()
-        downloads_group.setObjectName("downloads_group")
-        dl_layout = QVBoxLayout(downloads_group)
-        dl_layout.addWidget(QLabel("Downloads Ativos", styleSheet="font-weight: bold; font-size: 16px; color: white;"))
-        
-        self.downloads_scroll_area = QScrollArea()
-        self.downloads_scroll_area.setObjectName("downloads_scroll_area")
-        self.downloads_scroll_area.setWidgetResizable(True)
-        self.downloads_container = QWidget()
-        self.downloads_container.setObjectName("downloads_container")
-        self.downloads_container_layout = QVBoxLayout(self.downloads_container)
-        self.downloads_container_layout.setAlignment(Qt.AlignTop)
-        self.downloads_scroll_area.setWidget(self.downloads_container)
-        
-        dl_layout.addWidget(self.downloads_scroll_area)
-        layout.addWidget(downloads_group)
-        self.content_area.addWidget(page)
-
-    def setup_history_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(40, 40, 40, 40)
-        
-        title = QLabel("Histórico de Downloads")
-        title.setStyleSheet("font-size: 24px; font-weight: bold; color: white; margin-bottom: 20px;")
-        layout.addWidget(title)
-        
-        self.history_list = QListWidget()
-        self.history_list.setObjectName("history_list")
-        layout.addWidget(self.history_list)
-        
-        self.clear_btn = QPushButton("Limpar Histórico")
-        self.clear_btn.setObjectName("clear_btn")
-        self.clear_btn.setFixedSize(150, 40)
-        self.clear_btn.setCursor(Qt.PointingHandCursor)
-        layout.addWidget(self.clear_btn, alignment=Qt.AlignRight)
-        
-        self.content_area.addWidget(page)
-
-    def setup_favorites_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(40, 40, 40, 40)
-        
-        title = QLabel("Favoritos")
-        title.setStyleSheet("font-size: 24px; font-weight: bold; color: white; margin-bottom: 20px;")
-        layout.addWidget(title)
-        
-        self.favorites_list = QListWidget()
-        self.favorites_list.setObjectName("favorites_list")
-        layout.addWidget(self.favorites_list)
-        
-        self.content_area.addWidget(page)
-
-    def setup_settings_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(40, 40, 40, 40)
-        layout.setSpacing(20)
-        
-        title = QLabel("Configurações")
-        title.setStyleSheet("font-size: 24px; font-weight: bold; color: white; margin-bottom: 20px;")
-        layout.addWidget(title)
-        
-        setting_frame = QFrame()
-        setting_frame.setObjectName("setting_frame")
-        s_layout = QVBoxLayout(setting_frame)
-        s_layout.setContentsMargins(25, 25, 25, 25)
-        s_layout.setSpacing(20)
-        
-        s_layout.addWidget(QLabel("Gerais", styleSheet="font-weight: bold; font-size: 18px; color: white;"))
-        
-        # Download Directory row
-        dir_label = QLabel("Diretório de Download:")
-        dir_layout = QHBoxLayout()
-        self.settings_dir_input = QLineEdit()
-        self.settings_dir_input.setReadOnly(True)
-        self.settings_dir_btn = QPushButton("Escolher")
-        self.settings_dir_btn.setObjectName("choose_dir_settings_btn")
-        self.settings_dir_btn.setCursor(Qt.PointingHandCursor)
-        self.settings_dir_btn.clicked.connect(self.choose_settings_directory)
-        dir_layout.addWidget(self.settings_dir_input)
-        dir_layout.addWidget(self.settings_dir_btn)
-        
-        s_layout.addWidget(dir_label)
-        s_layout.addLayout(dir_layout)
-        
-        # Concurrent Downloads row
-        concurrent_label = QLabel("Downloads Simultâneos (1-5):")
-        concurrent_layout = QHBoxLayout()
-        self.settings_concurrent_slider = QSlider(Qt.Horizontal)
-        self.settings_concurrent_slider.setMinimum(1)
-        self.settings_concurrent_slider.setMaximum(5)
-        self.settings_concurrent_slider.setTickPosition(QSlider.TicksBelow)
-        self.settings_concurrent_slider.setTickInterval(1)
-        
-        self.settings_concurrent_val_lbl = QLabel("1")
-        self.settings_concurrent_val_lbl.setFixedWidth(20)
-        self.settings_concurrent_slider.valueChanged.connect(
-            lambda val: self.settings_concurrent_val_lbl.setText(str(val))
-        )
-        
-        concurrent_layout.addWidget(self.settings_concurrent_slider)
-        concurrent_layout.addWidget(self.settings_concurrent_val_lbl)
-        
-        s_layout.addWidget(concurrent_label)
-        s_layout.addLayout(concurrent_layout)
-        
-        # Save Button
-        self.settings_save_btn = QPushButton("Salvar Configurações")
-        self.settings_save_btn.setObjectName("save_settings_btn")
-        self.settings_save_btn.setFixedHeight(40)
-        self.settings_save_btn.setCursor(Qt.PointingHandCursor)
-        self.settings_save_btn.clicked.connect(self.save_settings_from_ui)
-        s_layout.addWidget(self.settings_save_btn)
-        
-        layout.addWidget(setting_frame)
-        layout.addStretch()
-        
-        self.content_area.addWidget(page)
+        self.navbar.btn_home.setChecked(True)
 
     def setup_connections(self):
+        # Conexões da Barra de Navegação
         self.navbar.btn_home.clicked.connect(lambda: self.switch_tab(0))
         self.navbar.btn_history.clicked.connect(lambda: self.switch_tab(1))
         self.navbar.btn_favorites.clicked.connect(lambda: self.switch_tab(2))
         self.navbar.btn_settings.clicked.connect(lambda: self.switch_tab(3))
-        
+
+        # Conexões da Página Inicial
+        self.home_page.url_input.returnPressed.connect(self.check_url)
+        self.home_page.verify_btn.clicked.connect(self.check_url)
+        self.home_page.btn_load_manual_cover.clicked.connect(self.load_manual_cover)
+        self.home_page.btn_download_cover_only.clicked.connect(self.download_cover_only)
+        self.home_page.btn_copy_cover_link.clicked.connect(self.copy_cover_link)
+        self.home_page.format_combo.currentTextChanged.connect(self.on_format_changed)
+        self.home_page.dir_btn.clicked.connect(self.choose_directory)
+        self.home_page.download_btn.clicked.connect(self.start_download)
+        self.home_page.cancel_btn.clicked.connect(self.cancel_download)
+
+        # Conexões da Página de Configurações
+        self.settings_page.settings_dir_btn.clicked.connect(self.choose_settings_directory)
+        self.settings_page.create_shortcut_btn.clicked.connect(self._on_create_shortcut_clicked)
+        self.settings_page.settings_save_btn.clicked.connect(self.save_settings_from_ui)
+
+        # Conexões da Página de Histórico
+        self.history_page.clear_btn.clicked.connect(self.clear_history)
+
+        # Sinais da Lógica
         self.update_video_info_signal.connect(self.update_video_info_ui)
         self.update_spotify_info_signal.connect(self.update_spotify_info_ui)
         self.update_thumbnail_signal.connect(self._apply_thumbnail_from_image)
-        
-        self.clear_btn.clicked.connect(self.clear_history)
+        self.url_check_error_signal.connect(self.on_url_check_error)
+        self.search_results_signal.connect(self._on_search_results)
+
+    def on_url_check_error(self, err_msg):
+        self.preview_frame.setText(f"⚠️ {err_msg}")
+        self.download_btn.setEnabled(False)
 
     def switch_tab(self, index):
         self.content_area.setCurrentIndex(index)
@@ -463,15 +265,26 @@ class MediaDownloaderPro(QMainWindow):
         self.dark_theme = True
         self.apply_theme("dark")
         self._save_settings()
-        
-        if self.download_pool is not None:
-            self.download_pool.shutdown(wait=False)
-            self.download_pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.concurrent_downloads)
+        self.download_manager.set_concurrent_downloads(self.concurrent_downloads)
+        logger.info(f"[Settings] Configurações salvas. Downloads simultâneos: {self.concurrent_downloads}")
 
     def check_url(self):
-        url = self.url_input.text()
-        if not url: return
+        raw_text = self.url_input.text().strip()
+        if not raw_text:
+            return
 
+        # Detecção inteligente: URL vs Termo de busca
+        if not is_url(raw_text):
+            self._start_search(raw_text)
+            return
+
+        # Garante esquema http/https se for URL sem esquema
+        url = raw_text
+        if not url.startswith(('http://', 'https://')):
+            url = f"https://{url}"
+            self.url_input.setText(url)
+
+        self.current_verified_url = url
         self.download_btn.setEnabled(False)
         self.preview_frame.setText("Verificando...")
         self.preview_frame.setPixmap(QPixmap())
@@ -480,17 +293,85 @@ class MediaDownloaderPro(QMainWindow):
         if "spotify.com" in url:
             self.is_spotify_url = True
             def _spot_worker():
-                info = fetch_spotify_info(url)
-                if info:
-                    self.update_spotify_info_signal.emit(info)
+                try:
+                    info = fetch_spotify_info(url)
+                    if info:
+                        self.update_spotify_info_signal.emit(info)
+                    else:
+                        self.url_check_error_signal.emit("Nenhuma faixa encontrada no Spotify.")
+                except Exception as e:
+                    self.url_check_error_signal.emit(f"Erro no Spotify: {e}")
             threading.Thread(target=_spot_worker, daemon=True).start()
         else:
             self.is_spotify_url = False
             def _yt_worker():
-                info = fetch_youtube_info(url)
-                if info:
-                    self.update_video_info_signal.emit(info)
+                try:
+                    info = fetch_youtube_info(url)
+                    if info:
+                        self.update_video_info_signal.emit(info)
+                    else:
+                        self.url_check_error_signal.emit("Vídeo ou playlist não encontrado.")
+                except Exception as e:
+                    self.url_check_error_signal.emit(f"Erro ao verificar: {e}")
             threading.Thread(target=_yt_worker, daemon=True).start()
+
+    def _start_search(self, query: str):
+        self.preview_frame.setText(f"🔍 Buscando '{query[:28]}'...")
+        self.preview_frame.setPixmap(QPixmap())
+        self.download_btn.setEnabled(False)
+        self.manual_cover_panel.setVisible(False)
+
+        def _search_worker():
+            try:
+                results = search_youtube(query, limit=5)
+                self.search_results_signal.emit(results, query)
+            except Exception as e:
+                logger.error(f"[Busca] Erro na busca: {e}")
+                self.url_check_error_signal.emit(f"Erro na busca: {e}")
+
+        threading.Thread(target=_search_worker, daemon=True).start()
+
+    def _on_search_results(self, results: list, query: str):
+        if not results:
+            self.url_check_error_signal.emit(f"Nenhum resultado para: '{query}'")
+            return
+
+        tracks = []
+        for entry in results:
+            tracks.append({
+                'title': entry.get('title', 'Sem título'),
+                'artist': entry.get('artist', ''),
+                'duration': entry.get('duration', ''),
+                'url': entry.get('url', ''),
+                'thumbnail': entry.get('thumbnail', ''),
+                'raw_entry': entry.get('raw_entry', entry),
+            })
+
+        first_thumb = tracks[0].get('thumbnail') if tracks else None
+        dialog = TrackSelectorDialog(
+            f"Busca: {query}",
+            tracks,
+            thumbnail_url=first_thumb,
+            single_select=True,
+            parent=self
+        )
+
+        if dialog.exec() == QDialog.Accepted and dialog.selected_tracks:
+            chosen = dialog.selected_tracks[0]
+            chosen_url = chosen.get('url', '')
+            if chosen_url:
+                self.url_input.setText(chosen_url)
+                self.current_verified_url = chosen_url
+                self.is_spotify_url = False
+                self.youtube_info = {
+                    'title': chosen['title'],
+                    'thumbnail': chosen.get('thumbnail', ''),
+                    'entries': [chosen.get('raw_entry', {})],
+                    '_type': 'video'
+                }
+                self.update_video_info_ui(self.youtube_info)
+        else:
+            self.preview_frame.setText("Busca cancelada.")
 
     def update_video_info_ui(self, info):
         self.youtube_info = info
@@ -612,6 +493,8 @@ class MediaDownloaderPro(QMainWindow):
         if dir_path:
             self.download_directory = dir_path
             self.dir_input.setText(dir_path)
+            self.settings_dir_input.setText(dir_path)
+            self._save_settings()
 
     def download_cover_image(self, thumbnail_url, album_title):
         try:
@@ -624,28 +507,129 @@ class MediaDownloaderPro(QMainWindow):
         except Exception as e:
             print(f"[Offstream] Erro ao salvar capa: {e}")
 
+    # ─────────────────────────────────────────────────────────────────────────
+    # DownloadManager: Slots thread-safe
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _on_task_started(self, task_id: str):
+        widget = self.task_widgets.get(task_id)
+        if widget:
+            widget.set_status("Baixando...")
+
+    def _on_task_progress(self, task_id: str, downloaded: float, total: float, speed: float, eta: float, stage: str):
+        widget = self.task_widgets.get(task_id)
+        if widget:
+            widget.update_metrics(downloaded, total, speed, eta, stage)
+
+    def _on_task_status(self, task_id: str, status_msg: str):
+        widget = self.task_widgets.get(task_id)
+        if widget:
+            widget.set_status(status_msg)
+
+    def _on_task_finished(self, task_id: str, file_path: str, metadata: dict):
+        widget = self.task_widgets.get(task_id)
+        if widget:
+            widget.set_finished(file_path, metadata)
+            widget.open_folder_signal.connect(open_file_folder)
+
+        # Salva no histórico
+        if metadata:
+            storage.save_history_entry(
+                title=metadata.get("title", "Sem título"),
+                formato=metadata.get("formato", ""),
+                qualidade=metadata.get("qualidade", ""),
+                file_path=file_path,
+                thumbnail_url=metadata.get("thumbnail_url", ""),
+                url=metadata.get("url", ""),
+                source=metadata.get("source", "YouTube"),
+                history_lock=self.history_lock,
+                status="Concluído",
+                artist=metadata.get("artist", ""),
+                album=metadata.get("album", "")
+            )
+
+        # Notificação no sistema via bandeja
+        if self.tray_icon and metadata:
+            track_title = metadata.get("title", "Download concluído")
+            self.tray_icon.showMessage(
+                "Download Concluído",
+                f"{track_title[:45]}",
+                QSystemTrayIcon.Information,
+                3000
+            )
+
+        # Atualiza botões se não há mais downloads ativos
+        if not self.download_manager.has_active_tasks():
+            self.cancel_btn.setEnabled(False)
+            self.download_btn.setEnabled(True)
+
+    def _on_task_error(self, task_id: str, error_msg: str):
+        widget = self.task_widgets.get(task_id)
+        if widget:
+            widget.set_error(error_msg)
+        logger.error(f"[UI] Erro na tarefa {task_id}: {error_msg}")
+
+        if not self.download_manager.has_active_tasks():
+            self.cancel_btn.setEnabled(False)
+            self.download_btn.setEnabled(True)
+
+    def _on_task_cancelled(self, task_id: str):
+        widget = self.task_widgets.get(task_id)
+        if widget:
+            widget.set_status("Cancelado")
+
+        if not self.download_manager.has_active_tasks():
+            self.cancel_btn.setEnabled(False)
+            self.download_btn.setEnabled(True)
+
+    def _create_download_widget(self, task: DownloadTask, title: str, thumbnail_url: str = "") -> DownloadItemWidget:
+        """Cria e registra um DownloadItemWidget para uma DownloadTask."""
+        source = task.source
+        widget = DownloadItemWidget(title, task_id=task.task_id, status="Na fila", source=source)
+        widget.url = task.url
+        widget.thumbnail_url = thumbnail_url
+        widget.format_pref = task.formato
+        widget.add_to_favorites_signal.connect(self._save_favorite)
+        widget.cancel_requested.connect(self.download_manager.cancel_task)
+        widget.open_folder_signal.connect(open_file_folder)
+        self.task_widgets[task.task_id] = widget
+        self.downloads_container_layout.addWidget(widget)
+        return widget
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # start_download: usa DownloadManager
+    # ─────────────────────────────────────────────────────────────────────────
+
     def start_download(self):
-        url = self.url_input.text()
+        url = getattr(self, 'current_verified_url', '') or self.url_input.text().strip()
         if not url and not self.spotify_songs:
             return
 
         formato = self.format_combo.currentText()
         qualidade = self.quality_combo.currentText()
 
-        # ─── Spotify: Álbum / Playlist ────────────────────────────────────────
+        # ─── Spotify: Música / Álbum / Playlist ───────────────────────────────
         if self.is_spotify_url and self.spotify_songs:
             if len(self.spotify_songs) == 1:
-                title = f"{self.spotify_songs[0].artist} - {self.spotify_songs[0].name}"
-                item_widget = DownloadItemWidget(title, 0, "Preparando...")
-                item_widget.url = self.spotify_songs[0].url
-                item_widget.thumbnail_url = self.spotify_songs[0].cover_url
-                item_widget.format_pref = formato
-                item_widget.add_to_favorites_signal.connect(self._save_favorite)
-                self.downloads_container_layout.addWidget(item_widget)
-                threading.Thread(
-                    target=execute_spotify_download,
-                    args=(formato, item_widget, self.spotify_songs, self.download_directory, self._save_history_entry)
-                ).start()
+                song = self.spotify_songs[0]
+                title = f"{song.artist} - {song.name}"
+                task = DownloadTask(
+                    url=song.url,
+                    title=title,
+                    source="Spotify",
+                    formato=formato,
+                    qualidade=qualidade,
+                    download_directory=self.download_directory,
+                    spotify_songs=self.spotify_songs,
+                    thumbnail_url=getattr(song, 'cover_url', ''),
+                    artist=getattr(song, 'artist', ''),
+                    album=getattr(song, 'album_name', ''),
+                )
+                self._create_download_widget(task, title, task.thumbnail_url)
+                self.cancel_btn.setEnabled(True)
+                self.download_btn.setEnabled(False)
+                self.download_manager.submit_task(task)
+
             else:
                 tracks = [
                     {
@@ -672,26 +656,24 @@ class MediaDownloaderPro(QMainWindow):
                     if not selected_songs:
                         return
 
-                    # Extrai os números originais das faixas no álbum
-                    track_numbers = [t.get('track_number') for t in dialog.selected_tracks]
-                    # Se todos são None (faixa sem posição), usa None para não numerar
-                    if all(n is None for n in track_numbers):
-                        track_numbers = None
-
                     dl_title = f"Spotify ({len(selected_songs)} faixa{'s' if len(selected_songs) != 1 else ''})"
-                    item_widget = DownloadItemWidget(dl_title, 0, "Preparando...")
-                    item_widget.url = selected_songs[0].url if len(selected_songs) == 1 else selected_songs[0].list_url
-                    item_widget.thumbnail_url = thumb_url
-                    item_widget.format_pref = formato
-                    item_widget.add_to_favorites_signal.connect(self._save_favorite)
-                    self.downloads_container_layout.addWidget(item_widget)
-                    threading.Thread(
-                        target=execute_spotify_download,
-                        args=(formato, item_widget, selected_songs, self.download_directory, self._save_history_entry),
-                        kwargs={'track_numbers': track_numbers}
-                    ).start()
+                    task = DownloadTask(
+                        url=selected_songs[0].url if len(selected_songs) == 1 else url,
+                        title=dl_title,
+                        source="Spotify",
+                        formato=formato,
+                        qualidade=qualidade,
+                        download_directory=self.download_directory,
+                        spotify_songs=selected_songs,
+                        total_tracks=len(selected_songs),
+                        thumbnail_url=thumb_url,
+                    )
+                    self._create_download_widget(task, dl_title, thumb_url)
+                    self.cancel_btn.setEnabled(True)
+                    self.download_btn.setEnabled(False)
+                    self.download_manager.submit_task(task)
 
-        # ─── YouTube / yt-dlp: Playlist ───────────────────────────────────────
+        # ─── YouTube / yt-dlp ─────────────────────────────────────────────────
         else:
             yt_info = getattr(self, 'youtube_info', {})
             entries = [e for e in (yt_info.get('entries') or []) if e is not None]
@@ -699,7 +681,7 @@ class MediaDownloaderPro(QMainWindow):
 
             if is_playlist and entries:
                 tracks = []
-                for entry in entries:
+                for i, entry in enumerate(entries):
                     if entry is None:
                         continue
                     dur_secs = entry.get('duration', 0) or 0
@@ -722,6 +704,7 @@ class MediaDownloaderPro(QMainWindow):
                         'duration': format_duration(dur_secs),
                         'url': track_url,
                         'thumbnail': entry_thumb,
+                        'track_number': i + 1,
                     })
 
                 playlist_title = yt_info.get('title', 'Playlist')
@@ -740,91 +723,47 @@ class MediaDownloaderPro(QMainWindow):
                     if not selected:
                         return
 
-                    self.is_cancelled = False
+                    # Padding correto: usa tamanho total da playlist
+                    max_track_num = len(entries)
+
                     self.cancel_btn.setEnabled(True)
                     self.download_btn.setEnabled(False)
 
-                    if self.download_pool is None:
-                        self.download_pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.concurrent_downloads)
-                        threading.Thread(target=self.process_download_queue, daemon=True).start()
-
-                    total_selected = len(selected)
                     for track in selected:
                         track_url = track.get('url', '')
                         if not track_url:
                             continue
-                        item_widget = DownloadItemWidget(track['title'], 0, "Na fila")
-                        item_widget.url = track_url
-                        item_widget.thumbnail_url = track.get('thumbnail', '')
-                        item_widget.format_pref = formato
-                        item_widget.add_to_favorites_signal.connect(self._save_favorite)
-                        self.downloads_container_layout.addWidget(item_widget)
-                        self.active_downloads.append(item_widget)
-                        # Inclui número da faixa original e total na fila
-                        self.download_queue.put((
-                            track_url, formato, qualidade,
-                            track.get('track_number'),  # posição original no álbum
-                            total_selected              # total de faixas selecionadas
-                        ))
+                        task = DownloadTask(
+                            url=track_url,
+                            title=track['title'],
+                            source="YouTube",
+                            formato=formato,
+                            qualidade=qualidade,
+                            download_directory=self.download_directory,
+                            track_number=track.get('track_number'),
+                            total_tracks=max_track_num,
+                            thumbnail_url=track.get('thumbnail', ''),
+                        )
+                        self._create_download_widget(task, track['title'], task.thumbnail_url)
+                        self.download_manager.submit_task(task)
 
             else:
-                self.download_queue.put((url, formato, qualidade))
-
-                item_widget = DownloadItemWidget("Aguardando...", 0, "Na fila")
-                item_widget.url = url
-                item_widget.thumbnail_url = yt_info.get('thumbnail', '') if yt_info else ''
-                item_widget.format_pref = formato
-                item_widget.add_to_favorites_signal.connect(self._save_favorite)
-                self.downloads_container_layout.addWidget(item_widget)
-                self.active_downloads.append(item_widget)
-
-                self.is_cancelled = False
+                # Vídeo / áudio único do YouTube
+                yt_title = yt_info.get('title', 'Aguardando...') if yt_info else 'Aguardando...'
+                yt_thumb = yt_info.get('thumbnail', '') if yt_info else ''
+                task = DownloadTask(
+                    url=url,
+                    title=yt_title,
+                    source="YouTube",
+                    formato=formato,
+                    qualidade=qualidade,
+                    download_directory=self.download_directory,
+                    thumbnail_url=yt_thumb,
+                )
+                self._create_download_widget(task, yt_title, yt_thumb)
                 self.cancel_btn.setEnabled(True)
                 self.download_btn.setEnabled(False)
-
-                if self.download_pool is None:
-                    self.download_pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.concurrent_downloads)
-                    threading.Thread(target=self.process_download_queue, daemon=True).start()
-
-    def process_download_queue(self):
-        while True:
-            try:
-                item = self.download_queue.get(timeout=1)
-                # Suporta itens com ou sem numeração de faixa
-                if len(item) == 5:
-                    url, formato, qualidade, track_number, total_tracks = item
-                else:
-                    url, formato, qualidade = item
-                    track_number = None
-                    total_tracks = None
-
-                widget = next((w for w in self.active_downloads if getattr(w, 'url', '') == url), None)
-
-                if widget:
-                    self.download_pool.submit(
-                        self._download_worker, url, formato, qualidade, widget, track_number, total_tracks
-                    )
-            except queue.Empty:
-                continue
-            except Exception as e:
-                print(f"Queue error: {e}")
-
-    def _download_worker(self, url, formato, qualidade, widget, track_number=None, total_tracks=None):
-        try:
-            execute_youtube_download(
-                url=url,
-                formato=formato,
-                qualidade=qualidade,
-                widget=widget,
-                download_directory=self.download_directory,
-                is_cancelled_fn=lambda: self.is_cancelled,
-                save_history_callback=self._save_history_entry,
-                track_number=track_number,
-                total_tracks=total_tracks
-            )
-        finally:
-            if widget in self.active_downloads:
-                self.active_downloads.remove(widget)
+                self.download_manager.submit_task(task)
 
     def on_format_changed(self, formato):
         self.quality_combo.clear()
@@ -839,15 +778,142 @@ class MediaDownloaderPro(QMainWindow):
             self.quality_combo.addItems(["320k", "192k", "128k"])
 
     def cancel_download(self):
-        self.is_cancelled = True
+        """Cancela todos os downloads ativos."""
+        self.download_manager.cancel_all()
         self.cancel_btn.setEnabled(False)
-        self.download_btn.setEnabled(True)
-        with self.download_queue.mutex:
-            self.download_queue.queue.clear()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasText():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasText():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        text = ""
+        if event.mimeData().hasUrls():
+            for u in event.mimeData().urls():
+                u_str = u.toString().strip()
+                if u_str.startswith("http://") or u_str.startswith("https://"):
+                    text = u_str
+                    break
+        if not text and event.mimeData().hasText():
+            text = event.mimeData().text().strip()
+
+        if text:
+            event.acceptProposedAction()
+            self.switch_tab(0)
+            self.url_input.setText(text)
+            self.check_url()
+        else:
+            event.ignore()
+
+    def setup_tray_icon(self):
+        """Inicializa o ícone da bandeja do sistema com menu de contexto."""
+        icon_path = get_resource_path(os.path.join("assets", "icon.png"))
+        if not os.path.exists(icon_path):
+            icon_path = get_resource_path(os.path.join("assets", "icon.ico"))
+        self.app_icon = QIcon(icon_path)
+        self.setWindowIcon(self.app_icon)
+
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray_icon = QSystemTrayIcon(self.app_icon, self)
+            self.tray_icon.setToolTip("Offstream Pro")
+
+            tray_menu = QMenu()
+            open_action = QAction("Abrir Offstream", self)
+            open_action.triggered.connect(self._restore_from_tray)
+            tray_menu.addAction(open_action)
+
+            tray_menu.addSeparator()
+
+            quit_action = QAction("Sair do Offstream", self)
+            quit_action.triggered.connect(self._force_quit)
+            tray_menu.addAction(quit_action)
+
+            self.tray_icon.setContextMenu(tray_menu)
+            self.tray_icon.activated.connect(self._on_tray_activated)
+            self.tray_icon.show()
+        else:
+            self.tray_icon = None
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._restore_from_tray()
+
+    def _restore_from_tray(self):
+        self.showNormal()
+        self.activateWindow()
+        self.raise_()
+
+    def _force_quit(self):
+        self._is_force_quitting = True
+        if self.tray_icon:
+            self.tray_icon.hide()
+        if self.download_manager.has_active_tasks():
+            self.download_manager.shutdown(cancel_pending=True)
+        QApplication.quit()
+
+    def _on_create_shortcut_clicked(self):
+        ok, msg = create_desktop_shortcut()
+        if ok:
+            self.create_shortcut_btn.setText("✔  Atalho Criado com Sucesso!")
+            QTimer.singleShot(3000, lambda: self.create_shortcut_btn.setText("🖥️  Criar Atalho na Área de Trabalho"))
+        else:
+            self.create_shortcut_btn.setText(f"⚠️  {msg[:30]}")
+            QTimer.singleShot(4000, lambda: self.create_shortcut_btn.setText("🖥️  Criar Atalho na Área de Trabalho"))
+
+    def closeEvent(self, event):
+        """Se houver downloads ativos, minimiza para a bandeja com aviso; senão encerra."""
+        if getattr(self, '_is_force_quitting', False):
+            if self.tray_icon:
+                self.tray_icon.hide()
+            self.download_manager.shutdown(cancel_pending=True)
+            event.accept()
+            return
+
+        if self.download_manager.has_active_tasks():
+            event.ignore()
+            self.hide()
+            if self.tray_icon:
+                self.tray_icon.showMessage(
+                    "Offstream Pro",
+                    "Os downloads continuam em execução em segundo plano.",
+                    QSystemTrayIcon.Information,
+                    3000
+                )
+        else:
+            if self.tray_icon:
+                self.tray_icon.hide()
+            self.download_manager.shutdown(cancel_pending=True)
+            event.accept()
 
 
 if __name__ == "__main__":
+    # Define AppUserModelID no Windows para agrupar corretamente o ícone na barra de tarefas
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Offstream.Pro.MediaDownloader")
+    except Exception:
+        pass
+
     app = QApplication(sys.argv)
+
+    # Garante instância única via QLockFile
+    lock_path = os.path.join(storage.get_app_data_dir(), "offstream.lock")
+    lock_file = QLockFile(lock_path)
+    lock_file.setStaleLockTime(30000)
+    if not lock_file.tryLock(100):
+        logger.warning("[Offstream] Outra instância do aplicativo já está em execução.")
+        sys.exit(0)
+
     window = MediaDownloaderPro()
+    window._lock_file = lock_file
     window.show()
     sys.exit(app.exec())
+

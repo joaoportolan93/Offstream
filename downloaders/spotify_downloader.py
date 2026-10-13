@@ -71,6 +71,95 @@ def fetch_spotify_info(url):
         return None
 
 
+def execute_spotify_download_task(task, manager):
+    """Executa o download de músicas do Spotify a partir de uma DownloadTask gerenciada."""
+    try:
+        from spotdl import Spotdl
+        songs = task.spotify_songs or []
+        if not songs:
+            manager.task_error.emit(task.task_id, "Nenhuma faixa selecionada para download")
+            return
+
+        total = len(songs)
+        manager.task_status.emit(task.task_id, "Inicializando SpotDL...")
+
+        audio_format = "mp3"
+        if "wav" in task.formato.lower():
+            audio_format = "wav"
+        elif "opus" in task.formato.lower():
+            audio_format = "opus"
+        elif "aac" in task.formato.lower():
+            audio_format = "m4a"
+
+        downloader_settings = {
+            'output': task.download_directory,
+            'format': audio_format,
+            'ffmpeg': shutil.which('ffmpeg') or 'ffmpeg',
+        }
+
+        spotdl = Spotdl(
+            client_id=SPOTIFY_CLIENT_ID,
+            client_secret=SPOTIFY_CLIENT_SECRET,
+            downloader_settings=downloader_settings
+        )
+
+        max_track = task.total_tracks or total
+        digits = max(len(str(max_track)), 2)
+
+        for i, song in enumerate(songs):
+            if task.cancel_event.is_set():
+                manager.task_cancelled.emit(task.task_id)
+                return
+
+            display_num = i + 1
+            msg = f"Baixando {display_num}/{total}: {song.name}"
+            manager.task_status.emit(task.task_id, msg)
+            manager.task_progress.emit(task.task_id, float(i), float(total), 0.0, 0.0, "spotify")
+
+            try:
+                res = spotdl.download(song)
+                if isinstance(res, tuple) and len(res) == 2:
+                    song_obj, path_obj = res
+                    if path_obj:
+                        file_path = str(path_obj)
+                        track_num = task.track_number if total == 1 else (i + 1)
+                        if track_num is not None:
+                            prefix = str(track_num).zfill(digits)
+                            parent_dir = os.path.dirname(file_path)
+                            original_name = os.path.basename(file_path)
+                            if not original_name[:digits].isdigit():
+                                numbered_name = f"{prefix} - {original_name}"
+                                numbered_path = os.path.join(parent_dir, numbered_name)
+                                try:
+                                    os.rename(file_path, numbered_path)
+                                    file_path = numbered_path
+                                except Exception:
+                                    pass
+
+                        metadata = {
+                            "title": song.name,
+                            "artist": song.artist,
+                            "album": getattr(song, 'album_name', '') or task.album,
+                            "url": song.url,
+                            "source": "Spotify",
+                            "formato": task.formato,
+                            "qualidade": "Melhor disponível",
+                            "thumbnail_url": song.cover_url
+                        }
+                        if os.path.exists(file_path):
+                            manager.task_finished.emit(task.task_id, file_path, metadata)
+            except Exception as e:
+                print(f"[Offstream] Erro ao baixar faixa '{song.name}': {e}")
+
+        manager.task_progress.emit(task.task_id, float(total), float(total), 0.0, 0.0, "spotify")
+        manager.task_status.emit(task.task_id, "Concluído")
+    except Exception as e:
+        if task.cancel_event.is_set():
+            manager.task_cancelled.emit(task.task_id)
+        else:
+            manager.task_error.emit(task.task_id, str(e))
+
+
 def execute_spotify_download(formato, widget, songs, download_directory, save_history_callback, track_numbers=None):
     """Executa o download das músicas do Spotify via SpotDL.
 
@@ -159,4 +248,5 @@ def execute_spotify_download(formato, widget, songs, download_directory, save_hi
         QTimer.singleShot(0, lambda: widget.status_lbl.setText("Download Spotify Concluído"))
 
     except Exception as e:
-        QTimer.singleShot(0, lambda: widget.status_lbl.setText(f"Erro: {str(e)[:20]}"))
+        error_msg = str(e)
+        QTimer.singleShot(0, lambda: widget.status_lbl.setText(f"Erro: {error_msg[:20]}"))

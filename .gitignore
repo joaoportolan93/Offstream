@@ -1,5 +1,6 @@
 # Environment variables
 .env
+.env.*
 
 # Python
 __pycache__/
@@ -15,12 +16,22 @@ ENV/
 .vscode/
 .idea/
 
-# Local data files
+# Local data & temporary files
 historico.json
 favoritos.json
 settings.json
+*.tmp
+*.bak
+*.log
+*.lnk
+*.lock
 
-# Build
+# Testing & Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Build & Dist
 build/
 dist/
 *.egg-info/

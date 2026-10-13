@@ -1,6 +1,7 @@
 import threading
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-                               QPushButton, QFrame, QScrollArea, QCheckBox, QWidget)
+                               QPushButton, QFrame, QScrollArea, QCheckBox,
+                               QRadioButton, QButtonGroup, QWidget)
 from PySide6.QtCore import Qt, Signal, QSize
 from PySide6.QtGui import QPixmap, QImage, QPainter, QPainterPath
 
@@ -10,13 +11,15 @@ from utils import _fetch_image_bytes
 class TrackSelectorDialog(QDialog):
     update_cover_signal = Signal(QImage)
 
-    def __init__(self, title, tracks, thumbnail_url=None, parent=None):
+    def __init__(self, title, tracks, thumbnail_url=None, single_select=False, parent=None):
         """
-        tracks: lista de dicts com {'title': str, 'url': str (opcional), 'artist': str (opcional), 'duration': str (opcional)}
+        tracks: lista de dicts com {'title': str, 'url': str (opcional), 'artist': str (opcional), 'duration': str (opcional), 'thumbnail': str (opcional)}
+        single_select: se True, opera em modo de seleção única com radio buttons (para resultados de busca)
         """
         super().__init__(parent)
         self.update_cover_signal.connect(self._apply_cover_from_image)
-        self.setWindowTitle("Selecionar Faixas")
+        self.single_select = single_select
+        self.setWindowTitle("Resultados da Busca" if single_select else "Selecionar Faixas")
         self.setMinimumSize(600, 680)
         self.setMaximumSize(700, 800)
         self.setModal(True)
@@ -25,6 +28,8 @@ class TrackSelectorDialog(QDialog):
         self.selected_tracks = []
         self.download_all = False
         self.save_cover = False
+        self.radio_buttons = []
+        self.radio_group = None
         self._setup_ui(title, thumbnail_url)
 
     def _setup_ui(self, title, thumbnail_url):
@@ -54,6 +59,25 @@ class TrackSelectorDialog(QDialog):
                 image: none;
             }
             QCheckBox::indicator:hover {
+                border: 2px solid #4a90e2;
+            }
+            QRadioButton {
+                color: #c0c0d0;
+                font-size: 13px;
+                spacing: 8px;
+            }
+            QRadioButton::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                border: 2px solid #454555;
+                background: #252535;
+            }
+            QRadioButton::indicator:checked {
+                background-color: #4a90e2;
+                border: 2px solid #4a90e2;
+            }
+            QRadioButton::indicator:hover {
                 border: 2px solid #4a90e2;
             }
             QScrollArea {
@@ -107,7 +131,12 @@ class TrackSelectorDialog(QDialog):
         title_label.setWordWrap(True)
         info_layout.addWidget(title_label)
 
-        count_label = QLabel(f"{len(self.tracks)} faixa{'s' if len(self.tracks) != 1 else ''}")
+        count_text = (
+            f"{len(self.tracks)} resultado{'s' if len(self.tracks) != 1 else ''}"
+            if self.single_select else
+            f"{len(self.tracks)} faixa{'s' if len(self.tracks) != 1 else ''}"
+        )
+        count_label = QLabel(count_text)
         count_label.setStyleSheet("color: #707080; font-size: 13px;")
         info_layout.addWidget(count_label)
 
@@ -125,6 +154,10 @@ class TrackSelectorDialog(QDialog):
             }
             QCheckBox::indicator:checked { background-color: #4a90e2; border: 2px solid #4a90e2; }
         """)
+        if self.single_select:
+            self.cover_check.setVisible(False)
+            if not thumbnail_url:
+                self.cover_label.setText("🔍\nBusca")
         info_layout.addWidget(self.cover_check)
         header_layout.addLayout(info_layout)
         root_layout.addWidget(header)
@@ -136,7 +169,8 @@ class TrackSelectorDialog(QDialog):
         controls_layout = QHBoxLayout(controls_bar)
         controls_layout.setContentsMargins(20, 0, 20, 0)
 
-        sel_label = QLabel("Faixas")
+        sel_text = "Resultados da Busca (duplo clique para escolher):" if self.single_select else "Faixas"
+        sel_label = QLabel(sel_text)
         sel_label.setStyleSheet("color: #808090; font-size: 12px; font-weight: bold; letter-spacing: 1px;")
         controls_layout.addWidget(sel_label)
         controls_layout.addStretch()
@@ -164,6 +198,11 @@ class TrackSelectorDialog(QDialog):
         """)
         desel_all_btn.clicked.connect(self._deselect_all)
         controls_layout.addWidget(desel_all_btn)
+
+        if self.single_select:
+            sel_all_btn.setVisible(False)
+            desel_all_btn.setVisible(False)
+
         root_layout.addWidget(controls_bar)
 
         # --- Lista de faixas com scroll ---
@@ -178,6 +217,10 @@ class TrackSelectorDialog(QDialog):
         self.tracks_layout.setSpacing(2)
 
         self.checkboxes = []
+        self.radio_buttons = []
+        if self.single_select:
+            self.radio_group = QButtonGroup(self)
+
         total_tracks = len(self.tracks)
         digits = max(len(str(total_tracks)), 2)
         for i, track in enumerate(self.tracks):
@@ -205,23 +248,37 @@ class TrackSelectorDialog(QDialog):
             num_label.setAlignment(Qt.AlignCenter)
             row_layout.addWidget(num_label)
 
-            # Checkbox com o título
             track_title = track.get('title', f'Faixa {i+1}')
             artist = track.get('artist', '')
             display_text = f"{track_title}" + (f" — {artist}" if artist else "")
-            cb = QCheckBox(display_text)
-            cb.setChecked(True)
-            cb.setStyleSheet("""
-                QCheckBox { color: #d0d0e0; font-size: 13px; }
-                QCheckBox::indicator {
-                    width: 17px; height: 17px;
-                    border-radius: 4px;
-                    border: 2px solid #454555;
-                    background: #252535;
-                }
-                QCheckBox::indicator:checked { background-color: #4a90e2; border: 2px solid #4a90e2; }
-            """)
-            row_layout.addWidget(cb, 1)
+
+            if self.single_select:
+                rb = QRadioButton(display_text)
+                if i == 0:
+                    rb.setChecked(True)
+                self.radio_group.addButton(rb, i)
+                rb.toggled.connect(lambda checked, t=track: self._on_radio_toggled(checked, t))
+                row_layout.addWidget(rb, 1)
+                self.radio_buttons.append((rb, track))
+
+                # Permite clicar em qualquer lugar da linha ou dar duplo clique para escolher
+                row.mousePressEvent = lambda event, r=rb: r.setChecked(True)
+                row.mouseDoubleClickEvent = lambda event, r=rb: (r.setChecked(True), self._on_download_selected())
+            else:
+                cb = QCheckBox(display_text)
+                cb.setChecked(True)
+                cb.setStyleSheet("""
+                    QCheckBox { color: #d0d0e0; font-size: 13px; }
+                    QCheckBox::indicator {
+                        width: 17px; height: 17px;
+                        border-radius: 4px;
+                        border: 2px solid #454555;
+                        background: #252535;
+                    }
+                    QCheckBox::indicator:checked { background-color: #4a90e2; border: 2px solid #4a90e2; }
+                """)
+                row_layout.addWidget(cb, 1)
+                self.checkboxes.append((cb, track))
 
             # Duração (se disponível)
             duration = track.get('duration', '')
@@ -231,7 +288,6 @@ class TrackSelectorDialog(QDialog):
                 dur_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 row_layout.addWidget(dur_label)
 
-            self.checkboxes.append((cb, track))
             self.tracks_layout.addWidget(row)
 
 
@@ -265,7 +321,8 @@ class TrackSelectorDialog(QDialog):
 
         footer_layout.addStretch()
 
-        sel_btn = QPushButton("⬇️  Baixar Selecionadas")
+        sel_btn_text = "✔  Escolher Faixa" if self.single_select else "⬇️  Baixar Selecionadas"
+        sel_btn = QPushButton(sel_btn_text)
         sel_btn.setFixedHeight(44)
         sel_btn.setStyleSheet("""
             QPushButton {
@@ -297,6 +354,8 @@ class TrackSelectorDialog(QDialog):
             QPushButton:hover { background-color: #357abd; }
         """)
         all_btn.clicked.connect(self._on_download_all)
+        if self.single_select:
+            all_btn.setVisible(False)
         footer_layout.addWidget(all_btn)
 
         root_layout.addWidget(footer)
@@ -358,7 +417,21 @@ class TrackSelectorDialog(QDialog):
         self.selected_tracks = [track for _, track in self.checkboxes]
         self.accept()
 
+    def _on_radio_toggled(self, checked, track):
+        if checked:
+            thumb = track.get('thumbnail')
+            if thumb:
+                threading.Thread(target=self._load_cover, args=(thumb,), daemon=True).start()
+
     def _on_download_selected(self):
+        if self.single_select:
+            selected = [t for rb, t in self.radio_buttons if rb.isChecked()]
+            if not selected and self.radio_buttons:
+                selected = [self.radio_buttons[0][1]]
+            self.selected_tracks = selected
+            self.accept()
+            return
+
         self.download_all = False
         self.save_cover = self.cover_check.isChecked()
         self.selected_tracks = [track for cb, track in self.checkboxes if cb.isChecked()]

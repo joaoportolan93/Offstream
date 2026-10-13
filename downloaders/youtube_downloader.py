@@ -6,7 +6,7 @@ import tempfile
 from PySide6.QtCore import QTimer
 from yt_dlp import YoutubeDL
 
-from utils import MyLogger
+from utils import MyLogger, format_duration
 
 
 def _find_zen_profile():
@@ -118,61 +118,147 @@ def _normalize_youtube_url(url):
 
 def fetch_youtube_info(url):
     """Primeira passagem: extrai metadados da playlist/vídeo sem baixar."""
+    tmp_dir = None
     try:
+        cookie_tuple, tmp_dir = get_cookie_file()
         ydl_opts = {
             'extract_flat': True,
             'ignoreerrors': True,
             'quiet': True,
             'no_warnings': True,
+            'js_runtimes': {'node': {}},
         }
-        with YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if not info:
-                return None
+        if cookie_tuple:
+            ydl_opts['cookiesfrombrowser'] = cookie_tuple
 
-            entries = [e for e in (info.get('entries') or []) if e]
+        info = None
+        try:
+            with YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as e:
+            if cookie_tuple:
+                ydl_opts.pop('cookiesfrombrowser', None)
+                try:
+                    with YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=False)
+                except Exception:
+                    raise e
+            else:
+                raise e
 
-            # Garante URLs válidas para cada entry
-            for entry in entries:
-                raw_url = entry.get('url') or entry.get('webpage_url') or ''
-                vid_id = entry.get('id') or ''
-                if not raw_url.startswith('http') and vid_id:
-                    entry['url'] = f'https://www.youtube.com/watch?v={vid_id}'
-                elif raw_url and not raw_url.startswith('http'):
-                    entry['url'] = f'https://www.youtube.com/watch?v={raw_url}'
+        if not info:
+            return None
 
-            # --- Resolve thumbnail confiável ---
-            thumb_url = ''
+        entries = [e for e in (info.get('entries') or []) if e]
 
-            playlist_id = info.get('id', '')
-            if playlist_id and info.get('_type') in ('playlist', 'multi_video', None):
-                if entries:
-                    first_id = entries[0].get('id', '')
-                    if first_id:
-                        thumb_url = f'https://i.ytimg.com/vi/{first_id}/hqdefault.jpg'
+        # Garante URLs válidas para cada entry
+        for entry in entries:
+            raw_url = entry.get('url') or entry.get('webpage_url') or ''
+            vid_id = entry.get('id') or ''
+            if not raw_url.startswith('http') and vid_id:
+                entry['url'] = f'https://www.youtube.com/watch?v={vid_id}'
+            elif raw_url and not raw_url.startswith('http'):
+                entry['url'] = f'https://www.youtube.com/watch?v={raw_url}'
 
-            if not thumb_url:
-                vid_id = info.get('id', '')
-                if vid_id:
-                    thumb_url = f'https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg'
+        # --- Resolve thumbnail confiável ---
+        thumb_url = ''
 
-            if not thumb_url:
-                thumb_url = info.get('thumbnail', '')
-                if not thumb_url and info.get('thumbnails'):
-                    best = max(
-                        info['thumbnails'],
-                        key=lambda t: (t.get('width', 0) or 0) * (t.get('height', 0) or 0),
-                        default=None
-                    )
-                    thumb_url = best.get('url', '') if best else ''
+        playlist_id = info.get('id', '')
+        if playlist_id and info.get('_type') in ('playlist', 'multi_video', None):
+            if entries:
+                first_id = entries[0].get('id', '')
+                if first_id:
+                    thumb_url = f'https://i.ytimg.com/vi/{first_id}/hqdefault.jpg'
 
-            print(f"[Thumb] URL resolvida: {thumb_url}")
-            info['thumbnail'] = thumb_url
-            return info
+        if not thumb_url:
+            vid_id = info.get('id', '')
+            if vid_id:
+                thumb_url = f'https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg'
+
+        if not thumb_url:
+            thumb_url = info.get('thumbnail', '')
+            if not thumb_url and info.get('thumbnails'):
+                best = max(
+                    info['thumbnails'],
+                    key=lambda t: (t.get('width', 0) or 0) * (t.get('height', 0) or 0),
+                    default=None
+                )
+                thumb_url = best.get('url', '') if best else ''
+
+        print(f"[Thumb] URL resolvida: {thumb_url}")
+        info['thumbnail'] = thumb_url
+        return info
 
     except Exception as e:
         print(f"Error fetching video info: {e}")
         return None
+
+
+def search_youtube(query, limit=5):
+    """
+    Busca vídeos no YouTube usando ytsearchN:query (modo flat, sem download).
+    Retorna lista de dicionários estruturados.
+    """
+    tmp_dir = None
+    try:
+        cookie_tuple, tmp_dir = get_cookie_file()
+        ydl_opts = {
+            'extract_flat': True,
+            'ignoreerrors': True,
+            'quiet': True,
+            'no_warnings': True,
+            'js_runtimes': {'node': {}},
+        }
+        if cookie_tuple:
+            ydl_opts['cookiesfrombrowser'] = cookie_tuple
+
+        search_target = f'ytsearch{limit}:{query}'
+        info = None
+        try:
+            with YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(search_target, download=False)
+        except Exception:
+            if cookie_tuple:
+                ydl_opts.pop('cookiesfrombrowser', None)
+                try:
+                    with YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(search_target, download=False)
+                except Exception:
+                    pass
+
+        if not info:
+            return []
+
+        entries = [e for e in (info.get('entries') or []) if e]
+        results = []
+        for e in entries:
+            vid_id = e.get('id', '')
+            raw_url = e.get('url') or e.get('webpage_url') or ''
+            if not raw_url.startswith('http') and vid_id:
+                raw_url = f'https://www.youtube.com/watch?v={vid_id}'
+            elif raw_url and not raw_url.startswith('http'):
+                raw_url = f'https://www.youtube.com/watch?v={raw_url}'
+
+            thumb_url = e.get('thumbnail', '')
+            if not thumb_url and e.get('thumbnails'):
+                bt = max(e['thumbnails'], key=lambda t: (t.get('width', 0) or 0) * (t.get('height', 0) or 0), default=None)
+                thumb_url = bt.get('url', '') if bt else ''
+
+            dur_secs = e.get('duration', 0) or 0
+
+            results.append({
+                'id': vid_id,
+                'title': e.get('title', 'Sem título'),
+                'artist': e.get('uploader') or e.get('channel') or '',
+                'duration': format_duration(dur_secs),
+                'url': raw_url,
+                'thumbnail': thumb_url,
+                'raw_entry': e,
+            })
+        return results
+    except Exception as e:
+        print(f"[Offstream] Erro na busca do YouTube: {e}")
+        return []
 
 
 def get_format_string(formato, qualidade):
@@ -196,71 +282,256 @@ def get_format_string(formato, qualidade):
         return 'bestaudio/best'
 
 
-def build_postprocessors(formato, qualidade):
+import time
+from yt_dlp.utils import DownloadCancelled
+
+
+def build_postprocessors(formato, qualidade, embed_metadata=True):
     fmt = formato.lower()
     q = qualidade.lower()
+    pps = []
     if 'mp3' in fmt:
-        if '320' in q:
-            pq = '320'
-        elif '128' in q:
-            pq = '128'
-        else:
-            pq = '192'
-        return [{
+        pq = '320' if '320' in q else ('128' if '128' in q else '192')
+        pps.append({
             'key': 'FFmpegExtractAudio',
             'preferredcodec': 'mp3',
             'preferredquality': pq,
-        }]
+        })
+        if embed_metadata:
+            pps.append({'key': 'FFmpegMetadata', 'add_metadata': True})
     elif 'wav' in fmt:
-        return [{
+        pps.append({
             'key': 'FFmpegExtractAudio',
             'preferredcodec': 'wav',
-        }]
+        })
     elif 'opus' in fmt:
-        return [{
+        pps.append({
             'key': 'FFmpegExtractAudio',
             'preferredcodec': 'opus',
-        }]
+        })
+        if embed_metadata:
+            pps.append({'key': 'FFmpegMetadata', 'add_metadata': True})
     elif 'aac' in fmt:
-        return [{
+        pps.append({
             'key': 'FFmpegExtractAudio',
             'preferredcodec': 'm4a',
             'preferredquality': '256',
-        }]
-    return []
+        })
+        if embed_metadata:
+            pps.append({'key': 'FFmpegMetadata', 'add_metadata': True})
+    return pps
+
+
+def execute_youtube_download_task(task, manager):
+    """Executa o download de uma DownloadTask via yt-dlp usando sinais thread-safe do DownloadManager."""
+    tmp_dir = None
+    try:
+        manager.task_status.emit(task.task_id, "Iniciando download...")
+
+        # Monta prefixo de numeração da faixa quando disponível
+        if task.track_number is not None:
+            max_num = task.total_tracks or task.track_number
+            digits = max(len(str(max_num)), 2)
+            prefix = str(task.track_number).zfill(digits)
+            outtmpl = os.path.join(task.download_directory, f'{prefix} - %(title)s.%(ext)s')
+        else:
+            outtmpl = os.path.join(task.download_directory, '%(title)s.%(ext)s')
+
+        dl_url = _normalize_youtube_url(task.url)
+        logger = MyLogger()
+
+        def task_progress_hook(d):
+            if task.cancel_event.is_set():
+                raise DownloadCancelled("Download cancelado pelo usuário")
+
+            if d['status'] == 'downloading':
+                downloaded = d.get('downloaded_bytes') or 0
+                total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+                speed = float(d.get('speed') or 0.0)
+                eta = float(d.get('eta') or 0.0)
+                stage = "downloading"
+
+                now = time.time()
+                if now - task.last_emit_time >= 0.12 or (total > 0 and downloaded >= total):
+                    task.last_emit_time = now
+                    manager.task_progress.emit(task.task_id, float(downloaded), float(total), speed, eta, stage)
+
+            elif d['status'] == 'finished':
+                manager.task_status.emit(task.task_id, "Processando arquivo...")
+
+        def task_pp_hook(d):
+            if task.cancel_event.is_set():
+                raise DownloadCancelled("Download cancelado pelo usuário")
+            if d.get('status') == 'started':
+                pp_name = str(d.get('postprocessor', ''))
+                if 'ExtractAudio' in pp_name:
+                    manager.task_status.emit(task.task_id, "Convertendo áudio...")
+                elif 'Metadata' in pp_name:
+                    manager.task_status.emit(task.task_id, "Gravando metadados...")
+                else:
+                    manager.task_status.emit(task.task_id, "Processando...")
+
+        def build_opts(cookie_tuple=None):
+            opts = {
+                'format': get_format_string(task.formato, task.qualidade),
+                'outtmpl': outtmpl,
+                'progress_hooks': [task_progress_hook],
+                'postprocessor_hooks': [task_pp_hook],
+                'concurrent_fragment_downloads': 3,
+                'quiet': True,
+                'no_warnings': True,
+                # NÃO usar ignoreerrors aqui: precisamos que erros de bot/formato
+                # levantem exceção para o fallback de cookies funcionar corretamente.
+                'logger': logger,
+                'js_runtimes': {'node': {}},
+            }
+            ff_bin = shutil.which('ffmpeg')
+            if ff_bin:
+                opts['ffmpeg_location'] = os.path.dirname(ff_bin)
+            if cookie_tuple:
+                opts['cookiesfrombrowser'] = cookie_tuple
+            postprocessors = build_postprocessors(task.formato, task.qualidade)
+            if postprocessors:
+                opts['postprocessors'] = postprocessors
+            return opts
+
+        info = None
+        prepared_filename = None
+        cookie_tuple, tmp_dir = get_cookie_file()
+
+        _BOT_KEYWORDS = ('sign in', 'confirm you', 'not a bot', 'login required')
+
+        def _is_bot_error(exc):
+            return any(kw in str(exc).lower() for kw in _BOT_KEYWORDS)
+
+        # 1ª tentativa: com cookies (contorna anti-bot do YouTube)
+        if cookie_tuple and not task.cancel_event.is_set():
+            try:
+                with YoutubeDL(build_opts(cookie_tuple)) as ydl:
+                    info = ydl.extract_info(dl_url, download=True)
+                    if info:
+                        prepared_filename = ydl.prepare_filename(info)
+            except DownloadCancelled:
+                raise
+            except Exception as e:
+                if _is_bot_error(e):
+                    logger.warning(f"[Offstream] YouTube pediu autenticação mesmo com cookies ({e}). Cookies podem estar expirados.")
+                else:
+                    logger.warning(f"[Offstream] 1ª tentativa falhou ({e}). Tentando sem cookies...")
+
+        # 2ª tentativa: sem cookies se a 1ª falhou ou não havia cookies
+        if not info and not task.cancel_event.is_set():
+            try:
+                with YoutubeDL(build_opts(None)) as ydl:
+                    info = ydl.extract_info(dl_url, download=True)
+                    if info:
+                        prepared_filename = ydl.prepare_filename(info)
+            except DownloadCancelled:
+                raise
+            except Exception as e:
+                if _is_bot_error(e):
+                    raise Exception(
+                        "O YouTube bloqueou o download (anti-bot). "
+                        "Abra o YouTube no navegador, faça login, e tente novamente."
+                    ) from e
+                raise
+
+        if info:
+            title = info.get('title', task.title or 'Vídeo')
+            artist = info.get('artist') or info.get('uploader') or info.get('channel') or ''
+            album = info.get('album') or ''
+
+            # Extração heurística se for música e não tiver artista separado
+            if not artist and ' - ' in title:
+                parts = title.split(' - ', 1)
+                artist = parts[0].strip()
+                title_clean = parts[1].strip()
+            else:
+                title_clean = title
+
+            # Detecta o caminho real final
+            req_dls = info.get('requested_downloads') or []
+            final_path = req_dls[0].get('filepath') if req_dls else None
+            if not final_path or not os.path.exists(final_path):
+                if task.formato in ["MP3", "WAV"]:
+                    base, _ = os.path.splitext(prepared_filename)
+                    final_path = f"{base}.{task.formato.lower()}"
+                elif "opus" in task.formato.lower():
+                    base, _ = os.path.splitext(prepared_filename)
+                    final_path = f"{base}.opus"
+                elif "aac" in task.formato.lower():
+                    base, _ = os.path.splitext(prepared_filename)
+                    final_path = f"{base}.m4a"
+                else:
+                    final_path = prepared_filename
+
+            thumb_url = info.get('thumbnail', '') or task.thumbnail_url
+            metadata = {
+                "title": title_clean,
+                "artist": artist,
+                "album": album,
+                "url": task.url,
+                "source": "YouTube",
+                "formato": task.formato,
+                "qualidade": task.qualidade,
+                "thumbnail_url": thumb_url
+            }
+
+            manager.task_finished.emit(task.task_id, final_path or "", metadata)
+        else:
+            err = logger.last_error or "Download indisponível ou falhou"
+            manager.task_error.emit(task.task_id, err)
+
+    except DownloadCancelled:
+        manager.task_cancelled.emit(task.task_id)
+    except Exception as e:
+        if task.cancel_event.is_set():
+            manager.task_cancelled.emit(task.task_id)
+        else:
+            manager.task_error.emit(task.task_id, str(e))
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def progress_hook(d, widget, is_cancelled_fn):
+    """Wrapper para compatibilidade legada se chamado diretamente."""
     if is_cancelled_fn():
         raise Exception("Download Cancelado")
 
     if d['status'] == 'downloading':
         try:
-            p = d.get('_percent_str', '0%').replace('%', '')
-            progress = float(p)
-            QTimer.singleShot(0, lambda: widget.set_progress(int(progress)))
-            if int(progress) % 10 == 0:
-                sys.stdout.write(f"\r[Offstream] Baixando: {int(progress)}%")
-                sys.stdout.flush()
-        except:
+            downloaded = d.get('downloaded_bytes') or 0
+            total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+            if total > 0:
+                progress = int(downloaded / total * 100)
+                QTimer.singleShot(0, lambda: widget.set_progress(progress))
+        except Exception:
             pass
     elif d['status'] == 'finished':
-        sys.stdout.write(f"\r[Offstream] Baixando: 100%\n")
         QTimer.singleShot(0, lambda: widget.set_progress(100))
         QTimer.singleShot(0, lambda: widget.status_lbl.setText("Processando..."))
 
 
 def execute_youtube_download(url, formato, qualidade, widget, download_directory, is_cancelled_fn, save_history_callback, track_number=None, total_tracks=None):
+    """Função legada adaptada para compatibilidade retroativa."""
+    from download_manager import DownloadTask
+    task = DownloadTask(
+        url=url,
+        formato=formato,
+        qualidade=qualidade,
+        download_directory=download_directory,
+        track_number=track_number,
+        total_tracks=total_tracks
+    )
+    # Executa usando wrapper
+    import tempfile
     tmp_dir = None
     try:
-        print(f"\n[Offstream] Iniciando download: {url}")
         QTimer.singleShot(0, lambda: widget.status_lbl.setText("Baixando..."))
-
-        # Monta o prefixo de numeração da faixa quando disponível
         if track_number is not None:
             digits = len(str(total_tracks)) if total_tracks else 2
-            digits = max(digits, 2)  # mínimo 2 dígitos (01, 02...)
-            prefix = str(track_number).zfill(digits)
+            prefix = str(track_number).zfill(max(digits, 2))
             outtmpl = os.path.join(download_directory, f'{prefix} - %(title)s.%(ext)s')
         else:
             outtmpl = os.path.join(download_directory, '%(title)s.%(ext)s')
@@ -273,10 +544,12 @@ def execute_youtube_download(url, formato, qualidade, widget, download_directory
                 'format': get_format_string(formato, qualidade),
                 'outtmpl': outtmpl,
                 'progress_hooks': [lambda d: progress_hook(d, widget, is_cancelled_fn)],
+                'concurrent_fragment_downloads': 3,
                 'quiet': True,
                 'no_warnings': True,
                 'ignoreerrors': True,
                 'logger': logger,
+                'js_runtimes': {'node': {}},
             }
             ff_bin = shutil.which('ffmpeg')
             if ff_bin:
@@ -288,68 +561,25 @@ def execute_youtube_download(url, formato, qualidade, widget, download_directory
                 opts['postprocessors'] = postprocessors
             return opts
 
-        info = None
-        prepared_filename = None
-
-        # 1ª tentativa: SEM cookies e com os clientes padrão do yt-dlp
         with YoutubeDL(build_opts()) as ydl:
             info = ydl.extract_info(dl_url, download=True)
             if info:
                 prepared_filename = ydl.prepare_filename(info)
-
-        # 2ª tentativa: com cookies do navegador (ex.: vídeos com restrição de idade)
-        if not info and not is_cancelled_fn():
-            cookie_tuple, tmp_dir = get_cookie_file()
-            if cookie_tuple:
-                print("[Offstream] Tentando de novo com cookies do navegador...")
-                try:
-                    with YoutubeDL(build_opts(cookie_tuple)) as ydl:
-                        info = ydl.extract_info(dl_url, download=True)
-                        if info:
-                            prepared_filename = ydl.prepare_filename(info)
-                except Exception as e:
-                    print(f"[Offstream] Falha ao usar cookies: {e}")
-
-        if info:
-            title = info.get('title', 'Video')
-            QTimer.singleShot(0, lambda: widget.title_lbl.setText(title))
-            QTimer.singleShot(0, lambda: widget.set_progress(100))
-            QTimer.singleShot(0, lambda: widget.status_lbl.setText("Concluído"))
-            print(f"[Offstream] Download concluído: {title}")
-
-            if formato in ["MP3", "WAV"]:
-                target_ext = formato.lower()
-                base, _ = os.path.splitext(prepared_filename)
-                file_path = f"{base}.{target_ext}"
-            elif "opus" in formato.lower():
-                base, _ = os.path.splitext(prepared_filename)
-                file_path = f"{base}.opus"
-            elif "aac" in formato.lower():
-                base, _ = os.path.splitext(prepared_filename)
-                file_path = f"{base}.m4a"
-            else:
-                file_path = prepared_filename
-
-            thumb_url = info.get('thumbnail', '')
-            save_history_callback(
-                title=title,
-                formato=formato,
-                qualidade=qualidade,
-                file_path=file_path,
-                thumbnail_url=thumb_url,
-                url=url,
-                source="YouTube"
-            )
-        else:
-            err = logger.last_error or "sem detalhes"
-            label = "Indisponível" if "unavailable" in err.lower() else f"Erro: {err[:30]}"
-            QTimer.singleShot(0, lambda: widget.status_lbl.setText(label))
-
+                title = info.get('title', 'Video')
+                QTimer.singleShot(0, lambda: widget.title_lbl.setText(title))
+                QTimer.singleShot(0, lambda: widget.set_progress(100))
+                QTimer.singleShot(0, lambda: widget.status_lbl.setText("Concluído"))
+                req_dls = info.get('requested_downloads') or []
+                final_path = req_dls[0].get('filepath') if req_dls else prepared_filename
+                save_history_callback(
+                    title=title,
+                    formato=formato,
+                    qualidade=qualidade,
+                    file_path=final_path or prepared_filename,
+                    thumbnail_url=info.get('thumbnail', ''),
+                    url=url,
+                    source="YouTube"
+                )
     except Exception as e:
-        error_msg = str(e)
-        QTimer.singleShot(0, lambda: widget.status_lbl.setText(f"Erro: {error_msg[:20]}..."))
-        print(f"Download Critical Error: {e}")
-    finally:
-        # Apaga a cópia temporária dos cookies
-        if tmp_dir:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        err_msg = str(e)
+        QTimer.singleShot(0, lambda: widget.status_lbl.setText(f"Erro: {err_msg[:20]}..."))
