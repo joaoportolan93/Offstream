@@ -2,6 +2,12 @@
 .env
 .env.*
 
+# Sensitive keys & browser cookies
+*.key
+*.pem
+cookies.txt
+*cookies*.txt
+
 # Python
 __pycache__/
 *.py[cod]

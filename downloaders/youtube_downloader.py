@@ -68,6 +68,8 @@ def get_cookie_file():
     e retorna o caminho do cookies.txt gerado pelo yt-dlp.
     Retorna None se não conseguir.
     """
+    if sys.platform != 'win32':
+        return None, None
     try:
         import winreg
         reg_path = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"
@@ -116,35 +118,48 @@ def _normalize_youtube_url(url):
     return f'https://www.youtube.com/watch?v={m.group(1)}' if m else url
 
 
+def _extract_flat_info_with_cookie_fallback(target, cookie_tuple):
+    """
+    Executa extract_info em modo flat tentando primeiro com cookies e,
+    se retornar vazio/None (ex.: ignoreerrors capturando erro de sessão/SABR)
+    ou levantar exceção, tenta novamente sem cookies.
+    """
+    base_opts = {
+        'extract_flat': True,
+        'ignoreerrors': True,
+        'quiet': True,
+        'no_warnings': True,
+        'js_runtimes': {'node': {}},
+    }
+
+    def _has_usable_info(data):
+        if not data:
+            return False
+        if data.get('_type') == 'playlist' and not [e for e in (data.get('entries') or []) if e]:
+            return False
+        return True
+
+    if cookie_tuple:
+        opts_with_cookies = dict(base_opts, cookiesfrombrowser=cookie_tuple)
+        try:
+            with YoutubeDL(opts_with_cookies) as ydl:
+                info = ydl.extract_info(target, download=False)
+            if _has_usable_info(info):
+                return info
+            print("[Offstream] Extração com cookies retornou vazio. Tentando sem cookies...")
+        except Exception as e:
+            print(f"[Offstream] Extração com cookies falhou ({e}). Tentando sem cookies...")
+
+    with YoutubeDL(base_opts) as ydl:
+        return ydl.extract_info(target, download=False)
+
+
 def fetch_youtube_info(url):
     """Primeira passagem: extrai metadados da playlist/vídeo sem baixar."""
     tmp_dir = None
     try:
         cookie_tuple, tmp_dir = get_cookie_file()
-        ydl_opts = {
-            'extract_flat': True,
-            'ignoreerrors': True,
-            'quiet': True,
-            'no_warnings': True,
-            'js_runtimes': {'node': {}},
-        }
-        if cookie_tuple:
-            ydl_opts['cookiesfrombrowser'] = cookie_tuple
-
-        info = None
-        try:
-            with YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-        except Exception as e:
-            if cookie_tuple:
-                ydl_opts.pop('cookiesfrombrowser', None)
-                try:
-                    with YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(url, download=False)
-                except Exception:
-                    raise e
-            else:
-                raise e
+        info = _extract_flat_info_with_cookie_fallback(url, cookie_tuple)
 
         if not info:
             return None
@@ -192,6 +207,9 @@ def fetch_youtube_info(url):
     except Exception as e:
         print(f"Error fetching video info: {e}")
         return None
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def search_youtube(query, limit=5):
@@ -202,29 +220,8 @@ def search_youtube(query, limit=5):
     tmp_dir = None
     try:
         cookie_tuple, tmp_dir = get_cookie_file()
-        ydl_opts = {
-            'extract_flat': True,
-            'ignoreerrors': True,
-            'quiet': True,
-            'no_warnings': True,
-            'js_runtimes': {'node': {}},
-        }
-        if cookie_tuple:
-            ydl_opts['cookiesfrombrowser'] = cookie_tuple
-
         search_target = f'ytsearch{limit}:{query}'
-        info = None
-        try:
-            with YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(search_target, download=False)
-        except Exception:
-            if cookie_tuple:
-                ydl_opts.pop('cookiesfrombrowser', None)
-                try:
-                    with YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(search_target, download=False)
-                except Exception:
-                    pass
+        info = _extract_flat_info_with_cookie_fallback(search_target, cookie_tuple)
 
         if not info:
             return []
@@ -259,6 +256,9 @@ def search_youtube(query, limit=5):
     except Exception as e:
         print(f"[Offstream] Erro na busca do YouTube: {e}")
         return []
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def get_format_string(formato, qualidade):

@@ -2,10 +2,12 @@ import os
 import tempfile
 import unittest
 import threading
+from unittest.mock import patch
 
 import storage
 import utils
 from download_manager import DownloadManager, DownloadTask
+from downloaders import youtube_downloader
 
 
 class TestFases2A6(unittest.TestCase):
@@ -85,6 +87,64 @@ class TestFases2A6(unittest.TestCase):
                 self.assertEqual(entry["album"], "Álbum de Estreia")
             finally:
                 storage.HISTORY_FILE = orig_hist_file
+
+    def test_fetch_youtube_info_retries_without_cookies_when_none(self):
+        tmp_dir = tempfile.mkdtemp(prefix="offstream_test_")
+        calls = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def extract_info(self, url, download=False):
+                calls.append(self.opts.get("cookiesfrombrowser"))
+                if self.opts.get("cookiesfrombrowser"):
+                    return None
+                return {"id": "1pev8oN1rio", "title": "Se a SÉRIE tem isso eu VEJO"}
+
+        with patch.object(youtube_downloader, "get_cookie_file", return_value=(("firefox", tmp_dir), tmp_dir)), \
+             patch.object(youtube_downloader, "YoutubeDL", FakeYDL):
+            info = youtube_downloader.fetch_youtube_info("https://youtu.be/1pev8oN1rio")
+
+        self.assertIsNotNone(info)
+        self.assertEqual(info["title"], "Se a SÉRIE tem isso eu VEJO")
+        self.assertEqual(calls, [("firefox", tmp_dir), None])
+        self.assertFalse(os.path.exists(tmp_dir))
+
+    def test_search_youtube_retries_without_cookies_when_none(self):
+        tmp_dir = tempfile.mkdtemp(prefix="offstream_test_")
+        calls = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def extract_info(self, target, download=False):
+                calls.append(self.opts.get("cookiesfrombrowser"))
+                if self.opts.get("cookiesfrombrowser"):
+                    return None
+                return {"entries": [{"id": "abc12345678", "title": "Resultado", "duration": 90}]}
+
+        with patch.object(youtube_downloader, "get_cookie_file", return_value=(("firefox", tmp_dir), tmp_dir)), \
+             patch.object(youtube_downloader, "YoutubeDL", FakeYDL):
+            results = youtube_downloader.search_youtube("teste", limit=1)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["id"], "abc12345678")
+        self.assertEqual(calls, [("firefox", tmp_dir), None])
+        self.assertFalse(os.path.exists(tmp_dir))
 
 
 
